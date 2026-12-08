@@ -65,6 +65,31 @@ swift test --package-path Packages/TouchKit
 TOUCH_ADHOC_VERSION=1.0.0 TOUCH_ADHOC_BUILD_NUMBER=1 Scripts/package-adhoc-release.sh
 ```
 
+## 项目结构
+
+```text
+TouchApp/            主应用：启动器、搜索、截图、设置与功能界面
+Packages/TouchKit/   本地 Swift Package：核心、协议、插件与各功能模块
+Extensions/          Finder 扩展
+Services/            XPC 服务（截图、文件动作）
+TouchTests/          单元测试
+TouchUITests/        UI 测试（需要签名与真实运行环境）
+Website/             官网静态站点
+Scripts/             构建与打包脚本
+docs/                设计规格、实施计划与验收记录
+project.yml          XcodeGen 工程定义
+```
+
+## 贡献
+
+开发环境、测试命令与提交规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。安全问题请按 [SECURITY.md](SECURITY.md) 的私密渠道报告。
+
+参与本项目即表示同意遵守 [行为准则](CODE_OF_CONDUCT.md)。
+
 ## 反馈
 
 问题与建议请提交到 [Issues](https://github.com/lindaifeng/MacLunach/issues)。提交问题时请附上 macOS 版本、芯片类型与复现步骤。
+
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE)。

@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>一念 配色提案</title>
+<style>
+  :root { --page:#ECECEA; --ink:#1D1D1F; --ink2:#6B6B70; }
+  @media (prefers-color-scheme: dark) { :root { --page:#121213; --ink:#EDEDEF; --ink2:#9C9CA3; } }
+  * { box-sizing:border-box; margin:0; }
+  body { background:var(--page); color:var(--ink); font:14px/1.5 -apple-system, "SF Pro Text", "PingFang SC", system-ui, sans-serif; padding:40px 16px 80px; }
+  .wrap { max-width:1180px; margin:0 auto; }
+  h1 { font:600 28px/1.2 -apple-system, "SF Pro Display", "PingFang SC", sans-serif; letter-spacing:-.02em; }
+  .lead { color:var(--ink2); margin:8px 0 40px; max-width:720px; }
+  section { margin-bottom:64px; }
+  .head { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; margin-bottom:6px; }
+  .head h2 { font:600 20px/1.3 -apple-system, "SF Pro Display", "PingFang SC", sans-serif; letter-spacing:-.01em; }
+  .tag { font-size:12px; padding:2px 8px; border-radius:6px; background:rgba(127,127,127,.15); color:var(--ink2); }
+  .why { color:var(--ink2); max-width:820px; margin-bottom:18px; }
+  .pair { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  @media (max-width:860px){ .pair { grid-template-columns:1fr; } }
+
+  /* 桌面壁纸：用来体现毛玻璃的“透” */
+  .desk { border-radius:18px; padding:36px 28px; position:relative; overflow:hidden; min-height:420px; display:flex; align-items:center; justify-content:center; }
+  .desk.dark  { background: radial-gradient(120% 80% at 20% 10%, #3b4a63 0%, transparent 55%), radial-gradient(90% 70% at 85% 90%, #5a3f3a 0%, transparent 60%), linear-gradient(160deg,#1b2230,#0e1116); }
+  .desk.light { background: radial-gradient(120% 80% at 15% 0%, #f3d9c4 0%, transparent 55%), radial-gradient(90% 70% at 90% 100%, #b9cbe0 0%, transparent 60%), linear-gradient(160deg,#e9e3da,#cfd8e2); }
+  .blob { position:absolute; width:180px; height:180px; border-radius:50%; filter:blur(2px); opacity:.85; }
+  .dark .blob { background:#6d8fc4; left:8%; top:55%; }
+  .light .blob { background:#f0a979; right:10%; top:8%; }
+
+  /* 启动器窗口 —— 全部由 CSS 变量驱动 */
+  .win { position:relative; width:100%; max-width:500px; padding:14px; border-radius:var(--r-win);
+         background: var(--win-grad), var(--win);
+         -webkit-backdrop-filter: blur(var(--blur)) saturate(var(--sat)); backdrop-filter: blur(var(--blur)) saturate(var(--sat));
+         box-shadow: inset 0 1px 0 var(--hl), 0 0 0 0.5px var(--edge), 0 24px 60px -12px rgba(0,0,0,var(--shadow)); color:var(--t1); }
+  .search { display:flex; align-items:center; gap:10px; height:44px; padding:0 14px; border-radius:var(--r-search);
+            background:var(--field); box-shadow: inset 0 0 0 1px var(--accent-line), 0 0 0 4px var(--accent-ring); }
+  .search .ico { width:16px; height:16px; border:2px solid var(--t2); border-radius:50%; position:relative; flex:none; }
+  .search .ico:after { content:""; position:absolute; width:2px; height:6px; background:var(--t2); right:-4px; bottom:-5px; transform:rotate(-45deg); border-radius:1px; }
+  .search .ph { color:var(--t3); flex:1; font-size:15px; }
+  .search .caret { width:2px; height:18px; background:var(--accent); border-radius:1px; margin-left:-6px; }
+  .kbd { font:500 11px/1 -apple-system, sans-serif; color:var(--t2); padding:4px 6px; border-radius:6px; background:var(--card); box-shadow: inset 0 0 0 1px var(--border); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:12px; }
+  .card { border-radius:var(--r-card); padding:12px 14px; background:var(--card); box-shadow: inset 0 0 0 1px var(--border), inset 0 1px 0 var(--card-hl); min-height:104px; display:flex; flex-direction:column; gap:6px; }
+  .card.hover { background:var(--card-hover); }
+  .ct { font-weight:600; font-size:13px; display:flex; justify-content:space-between; align-items:center; }
+  .sub { color:var(--t2); font-size:12px; }
+  .weak { color:var(--t3); font-size:11px; }
+  .bar { height:5px; border-radius:3px; background:var(--sep); overflow:hidden; margin-top:auto; }
+  .bar i { display:block; height:100%; width:62%; background:var(--accent); border-radius:3px; }
+  .task { display:flex; align-items:center; gap:7px; font-size:12px; color:var(--t2); }
+  .chk { width:12px; height:12px; border-radius:4px; box-shadow: inset 0 0 0 1.5px var(--t3); flex:none; }
+  .chk.on { background:var(--ok); box-shadow:none; }
+  .done { text-decoration:line-through; color:var(--t3); }
+  .clip { font:12px/1.4 "SF Mono", ui-monospace, Menlo, monospace; color:var(--t2); padding:6px 8px; border-radius:calc(var(--r-card) - 6px); background:var(--sep); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .clip.sel { background:var(--accent-soft); color:var(--t1); }
+  .timer { font:600 26px/1 -apple-system, "SF Pro Display", sans-serif; letter-spacing:-.02em; font-variant-numeric:tabular-nums; }
+  .btn { margin-top:auto; align-self:flex-start; font:600 12px/1 -apple-system, sans-serif; padding:7px 12px; border-radius:calc(var(--r-card) - 8px); background:var(--accent-fill); color:var(--on-accent); }
+  .lang { font-size:12px; color:var(--t2); }
+  .lang b { color:var(--t1); font-weight:500; }
+  .divider { height:1px; background:var(--sep); margin:12px 2px 10px; }
+  .status { display:flex; gap:6px; flex-wrap:wrap; }
+  .pill { font-size:11px; font-weight:500; padding:3px 8px; border-radius:20px; display:inline-flex; align-items:center; gap:5px; }
+  .pill:before { content:""; width:6px; height:6px; border-radius:50%; background:currentColor; }
+  .ok { color:var(--ok); background:color-mix(in srgb, var(--ok) 14%, transparent); }
+  .warn { color:var(--warn); background:color-mix(in srgb, var(--warn) 14%, transparent); }
+  .err { color:var(--err); background:color-mix(in srgb, var(--err) 14%, transparent); }
+
+  .sw { display:grid; grid-template-columns:repeat(auto-fill, minmax(92px,1fr)); gap:8px; margin-top:12px; }
+  .chip { border-radius:10px; overflow:hidden; box-shadow: inset 0 0 0 1px rgba(127,127,127,.18); background:var(--page); }
+  .chip div { height:36px; }
+  .chip p { font:11px/1.3 ui-monospace, Menlo, monospace; padding:6px 7px; color:var(--ink2); }
+  .chip p b { display:block; font:600 11px/1.3 -apple-system, "PingFang SC", sans-serif; color:var(--ink); }
+  .mode { font-size:12px; color:var(--ink2); margin:14px 0 0; font-weight:600; letter-spacing:.04em; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>一念 · 配色提案</h1>
+  <p class="lead">四套方案，每套都给出深色与浅色。前三套走 Apple 工业美学路线（中性灰 + 一个低饱和强调色），第四套是不依赖毛玻璃的包豪斯平面方案。窗口下方的壁纸只是为了体现材质的通透度。</p>
+  <div id="root"></div>
+</div>
+
+<script>
+const S = [
+ { id:'A', name:'钛灰 × 冰川蓝', tag:'推荐 · Apple 原生感',
+   why:'冷调石墨底 + 微暖的卡片层，强调色是去掉了荧光感的钢蓝。蓝色在 macOS 里天然代表“焦点/可交互”，用户无需学习；降低饱和度后它从“系统默认”变成“定制金属”。',
+   r:[22,14,14], blur:'40px', sat:'180%',
+   dark:{ win:'rgba(28,29,32,.72)', solid:'#1C1D20', grad:'linear-gradient(180deg, rgba(255,255,255,.045), rgba(255,255,255,0) 40%)', field:'rgba(255,255,255,.07)', card:'rgba(255,255,255,.055)', cardH:'rgba(255,255,255,.09)', border:'rgba(255,255,255,.08)', cardHl:'rgba(255,255,255,.06)', hl:'rgba(255,255,255,.12)', edge:'rgba(0,0,0,.5)', sep:'rgba(255,255,255,.07)', t1:'#EDEDEF', t2:'#9C9CA3', t3:'#66666D', accent:'#8AB0D8', fill:'#4C7DB0', on:'#FFFFFF', ok:'#7FB596', warn:'#D4AE6E', err:'#DE8A80', shadow:.45 },
+   light:{ win:'rgba(246,246,244,.74)', solid:'#F4F4F2', grad:'linear-gradient(180deg, rgba(255,255,255,.5), rgba(255,255,255,0) 45%)', field:'rgba(255,255,255,.62)', card:'rgba(255,255,255,.58)', cardH:'rgba(255,255,255,.78)', border:'rgba(0,0,0,.07)', cardHl:'rgba(255,255,255,.7)', hl:'rgba(255,255,255,.85)', edge:'rgba(0,0,0,.12)', sep:'rgba(0,0,0,.06)', t1:'#1D1D1F', t2:'#6B6B70', t3:'#A3A3A8', accent:'#3F6E9F', fill:'#3F6E9F', on:'#FFFFFF', ok:'#3E8A62', warn:'#A87728', err:'#B8483E', shadow:.18 } },
+ { id:'B', name:'暖石 × 古铜', tag:'温润 · 编辑感',
+   why:'参考 iPhone 钛金属“沙漠色”与 Starlight 星光色：所有灰都掺一点暖黄，强调色是哑光古铜。气质更像一本印刷精良的杂志，适合长时间停留的面板（每日任务、番茄钟）。',
+   r:[22,14,14], blur:'40px', sat:'160%',
+   dark:{ win:'rgba(31,29,27,.74)', solid:'#1E1C1A', grad:'linear-gradient(180deg, rgba(255,240,220,.05), rgba(255,240,220,0) 40%)', field:'rgba(255,246,235,.07)', card:'rgba(255,246,235,.05)', cardH:'rgba(255,246,235,.085)', border:'rgba(255,240,225,.08)', cardHl:'rgba(255,240,225,.06)', hl:'rgba(255,245,235,.12)', edge:'rgba(0,0,0,.5)', sep:'rgba(255,240,225,.07)', t1:'#EFEBE5', t2:'#A39D95', t3:'#6E6962', accent:'#CC9A6C', fill:'#A8754A', on:'#FFF8F0', ok:'#94B38A', warn:'#D6BE6A', err:'#D98579', shadow:.45 },
+   light:{ win:'rgba(247,244,239,.76)', solid:'#F5F2EC', grad:'linear-gradient(180deg, rgba(255,255,255,.5), rgba(255,255,255,0) 45%)', field:'rgba(255,253,249,.66)', card:'rgba(255,253,249,.6)', cardH:'rgba(255,253,249,.8)', border:'rgba(60,40,20,.08)', cardHl:'rgba(255,255,255,.7)', hl:'rgba(255,255,255,.85)', edge:'rgba(60,40,20,.12)', sep:'rgba(60,40,20,.06)', t1:'#23201C', t2:'#746D64', t3:'#ABA49A', accent:'#9A6A3E', fill:'#9A6A3E', on:'#FFFFFF', ok:'#4E7D46', warn:'#9A7A1E', err:'#B04A3E', shadow:.18 } },
+ { id:'C', name:'墨岩 × 鼠尾草', tag:'Sonoma · 安静',
+   why:'取自 macOS Sonoma 壁纸里起伏的灰绿山丘：灰里带一点点绿，强调色是鼠尾草绿。绿色天然有“专注、完成”的心理暗示，和番茄钟、每日任务的语义一致。',
+   r:[22,14,14], blur:'40px', sat:'170%',
+   dark:{ win:'rgba(26,28,28,.74)', solid:'#1A1C1C', grad:'linear-gradient(180deg, rgba(230,255,245,.04), rgba(230,255,245,0) 40%)', field:'rgba(240,255,248,.07)', card:'rgba(240,255,248,.05)', cardH:'rgba(240,255,248,.085)', border:'rgba(230,255,245,.07)', cardHl:'rgba(230,255,245,.05)', hl:'rgba(240,255,248,.11)', edge:'rgba(0,0,0,.5)', sep:'rgba(230,255,245,.07)', t1:'#E9ECEA', t2:'#9AA19D', t3:'#646A67', accent:'#93B4A0', fill:'#5E8670', on:'#FFFFFF', ok:'#AEC27E', warn:'#D6B06A', err:'#D9877E', shadow:.45 },
+   light:{ win:'rgba(243,245,243,.76)', solid:'#F1F3F1', grad:'linear-gradient(180deg, rgba(255,255,255,.5), rgba(255,255,255,0) 45%)', field:'rgba(255,255,255,.64)', card:'rgba(255,255,255,.58)', cardH:'rgba(255,255,255,.78)', border:'rgba(20,40,30,.08)', cardHl:'rgba(255,255,255,.7)', hl:'rgba(255,255,255,.85)', edge:'rgba(20,40,30,.12)', sep:'rgba(20,40,30,.06)', t1:'#1B1F1D', t2:'#66706B', t3:'#A0A8A3', accent:'#4E7560', fill:'#4E7560', on:'#FFFFFF', ok:'#6A8A2E', warn:'#A27726', err:'#B34A40', shadow:.18 } },
+ { id:'D', name:'包豪斯 · 朱红', tag:'另一条路 · 平面无玻璃',
+   why:'彻底放弃毛玻璃：纸白/墨黑实色底、小圆角、1px 硬边，只用一点朱红做信号。像 Braun 收音机或 Teenage Engineering 的面板。辨识度最高，也最“不像别人的启动器”。',
+   r:[10,6,6], blur:'0px', sat:'100%',
+   dark:{ win:'#151515', solid:'#151515', grad:'linear-gradient(transparent,transparent)', field:'#1F1F1F', card:'#1F1F1F', cardH:'#262626', border:'#2E2E2E', cardHl:'transparent', hl:'transparent', edge:'#2A2A2A', sep:'#2A2A2A', t1:'#F2EFE8', t2:'#A8A49C', t3:'#6B6862', accent:'#EE5A3A', fill:'#E4472A', on:'#FFFFFF', ok:'#6FAE84', warn:'#E8C14A', err:'#E07A8A', shadow:.5 },
+   light:{ win:'#F1EEE7', solid:'#F1EEE7', grad:'linear-gradient(transparent,transparent)', field:'#FAF8F3', card:'#FAF8F3', cardH:'#FFFFFF', border:'rgba(20,20,20,.12)', cardHl:'transparent', hl:'transparent', edge:'rgba(20,20,20,.18)', sep:'rgba(20,20,20,.08)', t1:'#141414', t2:'#5E5A54', t3:'#9C978F', accent:'#D9401F', fill:'#D9401F', on:'#FFFFFF', ok:'#2F6E4A', warn:'#B8891A', err:'#9C2A44', shadow:.16 } }
+];
+
+const vars = (s, m) => {
+  const c = s[m];
+  return `--win:${c.win};--win-grad:${c.grad};--field:${c.field};--card:${c.card};--card-hover:${c.cardH};--border:${c.border};--card-hl:${c.cardHl};--hl:${c.hl};--edge:${c.edge};--sep:${c.sep};--t1:${c.t1};--t2:${c.t2};--t3:${c.t3};--accent:${c.accent};--accent-fill:${c.fill};--on-accent:${c.on};--ok:${c.ok};--warn:${c.warn};--err:${c.err};--shadow:${c.shadow};--blur:${s.blur};--sat:${s.sat};--r-win:${s.r[0]}px;--r-search:${s.r[1]}px;--r-card:${s.r[2]}px;--accent-line:color-mix(in srgb, ${c.accent} 55%, transparent);--accent-ring:color-mix(in srgb, ${c.accent} 16%, transparent);--accent-soft:color-mix(in srgb, ${c.accent} 18%, transparent);`;
+};
+
+const launcher = (s, m) => `
+<div class="desk ${m}"><div class="blob"></div>
+ <div class="win" style="${vars(s,m)}">
+  <div class="search"><span class="ico"></span><span class="caret"></span><span class="ph">搜索应用、文件或输入命令…</span><span class="kbd">⌘ K</span></div>
+  <div class="grid">
+   <div class="card"><div class="ct">每日任务 <span class="weak">3 / 5</span></div>
+     <div class="task"><span class="chk on"></span><span class="done">回复设计评审</span></div>
+     <div class="task"><span class="chk"></span>整理配色 Token</div>
+     <div class="bar"><i></i></div></div>
+   <div class="card hover"><div class="ct">剪贴板 <span class="weak">悬停态</span></div>
+     <div class="clip sel">#3F6E9F</div><div class="clip">backdrop-filter: blur(40px)</div></div>
+   <div class="card"><div class="ct">番茄钟 <span class="weak">专注中</span></div>
+     <div class="timer">18:42</div><span class="btn">暂停</span></div>
+   <div class="card"><div class="ct">翻译</div>
+     <div class="lang">中文 → <b>English</b></div><div class="sub">念念不忘，必有回响</div><div class="weak">Whatever you hold on to will echo back.</div></div>
+  </div>
+  <div class="divider"></div>
+  <div class="status"><span class="pill ok">已完成</span><span class="pill warn">需要权限</span><span class="pill err">翻译失败</span></div>
+ </div></div>`;
+
+const sw = (s, m) => {
+  const c = s[m];
+  const items = [['窗口',c.solid],['主文字',c.t1],['次文字',c.t2],['占位符',c.t3],['强调色',c.accent],['按钮填充',c.fill],['成功',c.ok],['警告',c.warn],['错误',c.err]];
+  return `<div class="sw">${items.map(([n,h])=>`<div class="chip"><div style="background:${h}"></div><p><b>${n}</b>${h}</p></div>`).join('')}</div>`;
+};
+
+document.getElementById('root').innerHTML = S.map(s => `
+<section>
+ <div class="head"><h2>${s.id} · ${s.name}</h2><span class="tag">${s.tag}</span></div>
+ <p class="why">${s.why}</p>
+ <div class="pair">${launcher(s,'dark')}${launcher(s,'light')}</div>
+ <p class="mode">DARK</p>${sw(s,'dark')}
+ <p class="mode">LIGHT</p>${sw(s,'light')}
+</section>`).join('');
+</script>
+</body>
+</html>

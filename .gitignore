@@ -1,7 +1,25 @@
-.worktrees/
-DerivedData/
-build/
-.build/
+# macOS
 .DS_Store
-Touch.xcodeproj/
+
+# 构建产物
+.build/
+build/
+DerivedData/
 Packages/TouchKit/.build/
+Touch.xcodeproj/
+
+# 包管理依赖
+node_modules/
+
+# 本地交付与临时目录
+Artifacts/
+output/
+.tmp/
+.dumate/
+.playwright-cli/
+.worktrees/
+.superpowers/
+
+# Xcode 用户数据
+xcuserdata/
+*.xcuserstate

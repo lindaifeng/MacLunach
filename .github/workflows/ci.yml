@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: 构建与包级测试
+    runs-on: macos-15
+    steps:
+      - name: 检出
+        uses: actions/checkout@v4
+
+      - name: TouchKit 测试
+        run: swift test --package-path Packages/TouchKit
+
+      - name: 安装 XcodeGen
+        run: brew install xcodegen
+
+      - name: 生成工程
+        run: xcodegen generate
+
+      - name: 无签名构建
+        run: |
+          xcodebuild -project Touch.xcodeproj -scheme Touch -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO build

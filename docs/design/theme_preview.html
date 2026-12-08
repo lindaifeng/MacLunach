@@ -1,0 +1,895 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>一念 (Touch) UI 视觉配色重构方案对比</title>
+  <style>
+    :root {
+      --font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Helvetica Neue", sans-serif;
+    }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-font-smoothing: antialiased;
+    }
+    body {
+      font-family: var(--font-family);
+      background: #08090C;
+      color: #E2E8F0;
+      padding: 40px 24px 80px;
+      min-height: 100vh;
+    }
+    
+    header {
+      text-align: center;
+      max-width: 900px;
+      margin: 0 auto 40px;
+    }
+    header h1 {
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: -0.8px;
+      margin-bottom: 12px;
+      background: linear-gradient(135deg, #FFF 40%, #94A3B8);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    header p {
+      color: #64748B;
+      font-size: 15px;
+      line-height: 1.6;
+    }
+
+    /* 方案切换 Tabs */
+    .tab-bar {
+      display: flex;
+      justify-content: center;
+      gap: 10px;
+      margin-bottom: 36px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      color: #94A3B8;
+      padding: 10px 20px;
+      border-radius: 999px;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .tab-btn:hover {
+      background: rgba(255, 255, 255, 0.1);
+      color: #FFF;
+    }
+    .tab-btn.active {
+      background: #FFF;
+      color: #000;
+      font-weight: 600;
+      border-color: #FFF;
+      box-shadow: 0 4px 16px rgba(255, 255, 255, 0.15);
+    }
+    .color-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+
+    /* 主网格布局 */
+    .showcase-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+      gap: 32px;
+      max-width: 1440px;
+      margin: 0 auto;
+    }
+
+    .theme-card {
+      background: #111318;
+      border-radius: 20px;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      padding: 24px;
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.4);
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      transition: transform 0.25s ease, border-color 0.25s ease;
+    }
+    .theme-card:hover {
+      border-color: rgba(255, 255, 255, 0.15);
+      transform: translateY(-2px);
+    }
+
+    .card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      padding-bottom: 16px;
+    }
+    .badge {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-weight: 600;
+    }
+    .card-title {
+      font-size: 18px;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+    .card-subtitle {
+      font-size: 13px;
+      color: #64748B;
+    }
+
+    /* 调色板预览 */
+    .palette-row {
+      display: flex;
+      gap: 8px;
+    }
+    .swatch {
+      flex: 1;
+      height: 32px;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      font-family: monospace;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    /* 拟真 macOS 窗口组件 */
+    .mac-window {
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.5);
+      display: flex;
+      flex-direction: column;
+      font-size: 13px;
+    }
+    .window-header {
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .traffic-lights {
+      display: flex;
+      gap: 7px;
+    }
+    .traffic-light {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+    }
+    .traffic-close { background: #FF5F56; }
+    .traffic-min { background: #FFBD2E; }
+    .traffic-max { background: #27C93F; }
+    .window-title {
+      font-size: 12px;
+      font-weight: 600;
+      flex: 1;
+      text-align: center;
+      margin-right: 48px;
+    }
+
+    .window-body {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* 启动器搜索框 */
+    .launcher-search {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 14px;
+    }
+    .search-icon {
+      width: 16px;
+      height: 16px;
+      opacity: 0.6;
+    }
+
+    /* 侧边栏与列表模拟 */
+    .list-group {
+      border-radius: 10px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .list-item {
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      transition: background 0.15s;
+    }
+    .list-item-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .list-item-icon {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+    }
+
+    /* 开关 Toggle */
+    .toggle {
+      width: 38px;
+      height: 22px;
+      border-radius: 11px;
+      position: relative;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .toggle-knob {
+      width: 18px;
+      height: 18px;
+      background: #FFF;
+      border-radius: 50%;
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      transition: transform 0.2s;
+      box-shadow: 0 2px 5px rgba(0, 0, 0, 0.3);
+    }
+    .toggle.on .toggle-knob {
+      transform: translateX(16px);
+    }
+
+    /* 按钮样式 */
+    .btn-row {
+      display: flex;
+      gap: 10px;
+      margin-top: 4px;
+    }
+    .btn {
+      flex: 1;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 500;
+      text-align: center;
+      cursor: pointer;
+      transition: all 0.15s;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    /* 快捷键 Badge */
+    .key-badge {
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 5px;
+      font-family: ui-monospace, monospace;
+      font-weight: 600;
+    }
+
+    /* ------------------------------------------------------------- */
+    /* 风格 0: 当前现状 (Current Baseline) */
+    /* ------------------------------------------------------------- */
+    .theme-current .mac-window {
+      background: #484848; /* 水泥灰中灰 */
+      color: #E6E6E6;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+    }
+    .theme-current .window-header {
+      background: #525252;
+      border-bottom: 1px solid #3F3F3F;
+    }
+    .theme-current .window-title { color: #CCCCCC; }
+    .theme-current .launcher-search {
+      background: #3A3A3A;
+      color: #FFF;
+      border: 1px solid #5A5A5A;
+    }
+    .theme-current .list-group {
+      background: #3F3F3F;
+      border: 1px solid #555555;
+    }
+    .theme-current .list-item.active {
+      background: rgba(46, 189, 87, 0.16);
+      border-left: 3px solid #2EBD57;
+      color: #FFFFFF;
+    }
+    .theme-current .list-item-icon {
+      background: #2EBD57;
+      color: #FFF;
+    }
+    .theme-current .toggle.on {
+      background: #2EBD57; /* 纯草绿 */
+    }
+    .theme-current .btn-primary {
+      background: #2EBD57;
+      color: #FFF;
+      border: 1px solid #28A745;
+    }
+    .theme-current .btn-secondary {
+      background: #5A5A5A;
+      color: #EEE;
+      border: 1px solid #666;
+    }
+    .theme-current .key-badge {
+      background: rgba(46, 189, 87, 0.12);
+      color: #2EBD57;
+      border: 1px solid rgba(46, 189, 87, 0.3);
+    }
+
+    /* ------------------------------------------------------------- */
+    /* 方案 A: 深曜黑 + 极光薄荷电翠 (Deep Obsidian & Aurora Mint) - 推荐 */
+    /* ------------------------------------------------------------- */
+    .theme-a .mac-window {
+      background: rgba(13, 16, 23, 0.95); /* 深冷曜黑 */
+      backdrop-filter: blur(24px);
+      color: #F1F5F9;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      box-shadow: 0 20px 48px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+    }
+    .theme-a .window-header {
+      background: rgba(18, 22, 31, 0.6);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    }
+    .theme-a .window-title { color: #94A3B8; }
+    .theme-a .launcher-search {
+      background: rgba(255, 255, 255, 0.04);
+      color: #F8FAFC;
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.3);
+    }
+    .theme-a .launcher-search:focus-within {
+      border-color: rgba(0, 229, 153, 0.5);
+      box-shadow: 0 0 0 3px rgba(0, 229, 153, 0.15);
+    }
+    .theme-a .list-group {
+      background: rgba(255, 255, 255, 0.02);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+    }
+    .theme-a .list-item.active {
+      background: rgba(0, 229, 153, 0.08);
+      color: #F1F5F9;
+      border-left: 2.5px solid #00E599; /* 薄荷电翠 */
+    }
+    .theme-a .list-item-icon {
+      background: linear-gradient(135deg, rgba(0, 229, 153, 0.2), rgba(0, 229, 153, 0.05));
+      color: #00E599;
+      border: 1px solid rgba(0, 229, 153, 0.3);
+    }
+    .theme-a .toggle.on {
+      background: #00E599; /* 灵动电绿 */
+      box-shadow: 0 2px 10px rgba(0, 229, 153, 0.35);
+    }
+    .theme-a .btn-primary {
+      background: #00E599;
+      color: #051A12;
+      font-weight: 600;
+      border: none;
+      box-shadow: 0 3px 12px rgba(0, 229, 153, 0.25);
+    }
+    .theme-a .btn-primary:hover {
+      background: #14f1a6;
+      box-shadow: 0 4px 16px rgba(0, 229, 153, 0.35);
+    }
+    .theme-a .btn-secondary {
+      background: rgba(255, 255, 255, 0.05);
+      color: #94A3B8;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-a .key-badge {
+      background: rgba(0, 229, 153, 0.1);
+      color: #00E599;
+      border: 1px solid rgba(0, 229, 153, 0.2);
+    }
+
+    /* ------------------------------------------------------------- */
+    /* 方案 B: 深空石板蓝 + 苹果系统蓝 (Apple Pro Space Slate) */
+    /* ------------------------------------------------------------- */
+    .theme-b .mac-window {
+      background: rgba(24, 27, 34, 0.92); /* 苹果原生暗色 */
+      backdrop-filter: blur(28px);
+      color: #F5F5F7;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      box-shadow: 0 20px 48px rgba(0, 0, 0, 0.65);
+    }
+    .theme-b .window-header {
+      background: rgba(30, 34, 43, 0.6);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .theme-b .window-title { color: #86868B; }
+    .theme-b .launcher-search {
+      background: rgba(0, 0, 0, 0.25);
+      color: #FFF;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-b .list-group {
+      background: rgba(0, 0, 0, 0.15);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+    }
+    .theme-b .list-item.active {
+      background: #007AFF; /* 苹果蓝 */
+      color: #FFFFFF;
+      border-radius: 6px;
+      margin: 2px 4px;
+    }
+    .theme-b .list-item-icon {
+      background: rgba(255, 255, 255, 0.2);
+      color: #FFF;
+    }
+    .theme-b .list-item.active .list-item-icon {
+      background: rgba(255, 255, 255, 0.3);
+      color: #FFF;
+    }
+    .theme-b .toggle.on {
+      background: #007AFF;
+      box-shadow: 0 2px 8px rgba(0, 122, 255, 0.3);
+    }
+    .theme-b .btn-primary {
+      background: #007AFF;
+      color: #FFF;
+      font-weight: 500;
+      border: none;
+      box-shadow: 0 2px 8px rgba(0, 122, 255, 0.3);
+    }
+    .theme-b .btn-secondary {
+      background: rgba(255, 255, 255, 0.08);
+      color: #E1E1E6;
+      border: 1px solid rgba(255, 255, 255, 0.05);
+    }
+    .theme-b .key-badge {
+      background: rgba(255, 255, 255, 0.1);
+      color: #A1A1A6;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+    }
+    .theme-b .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #34C759; /* 仅状态指示用绿 */
+      display: inline-block;
+    }
+
+    /* ------------------------------------------------------------- */
+    /* 方案 C: 暗夜钛金 + 纯粹黑白高光 (Monochrome Titanium) */
+    /* ------------------------------------------------------------- */
+    .theme-c .mac-window {
+      background: #111111;
+      color: #EDEDED;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: 0 20px 48px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.15);
+    }
+    .theme-c .window-header {
+      background: #181818;
+      border-bottom: 1px solid #242424;
+    }
+    .theme-c .window-title { color: #707070; font-family: monospace; }
+    .theme-c .launcher-search {
+      background: #1A1A1A;
+      color: #FFF;
+      border: 1px solid #2C2C2C;
+    }
+    .theme-c .list-group {
+      background: #161616;
+      border: 1px solid #262626;
+    }
+    .theme-c .list-item.active {
+      background: #EDEDED; /* 纯白反色胶囊 */
+      color: #0A0A0A;
+      font-weight: 600;
+      border-radius: 6px;
+      margin: 2px 4px;
+    }
+    .theme-c .list-item-icon {
+      background: #2A2A2A;
+      color: #888;
+    }
+    .theme-c .list-item.active .list-item-icon {
+      background: #D4D4D4;
+      color: #111;
+    }
+    .theme-c .toggle.on {
+      background: #EDEDED;
+      box-shadow: 0 2px 8px rgba(255, 255, 255, 0.2);
+    }
+    .theme-c .toggle.on .toggle-knob {
+      background: #111;
+    }
+    .theme-c .btn-primary {
+      background: #EDEDED;
+      color: #0A0A0A;
+      font-weight: 600;
+      border: none;
+    }
+    .theme-c .btn-secondary {
+      background: #202020;
+      color: #A0A0A0;
+      border: 1px solid #303030;
+    }
+    .theme-c .key-badge {
+      background: #242424;
+      color: #D4D4D4;
+      border: 1px solid #363636;
+    }
+
+    /* 状态指示徽章 */
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+
+    /* 交互切换展示控制 */
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+
+  <header>
+    <h1>一念 (Touch) 视觉设计与配色重构方案对比</h1>
+    <p>基于第一性原理审查：解构材质反射、消除泥浆中灰浑浊感、规范“操作主色”与“状态指示色”的边界</p>
+  </header>
+
+  <!-- 视图切换 -->
+  <div class="tab-bar">
+    <button class="tab-btn active" onclick="switchFilter('all')">全部同屏对比 (All)</button>
+    <button class="tab-btn" onclick="switchFilter('theme-current')">
+      <span class="color-dot" style="background: #2EBD57;"></span>当前现状 (水泥灰+单色草绿)
+    </button>
+    <button class="tab-btn" onclick="switchFilter('theme-a')">
+      <span class="color-dot" style="background: #00E599;"></span>方案 A：深曜黑 + 薄荷电翠 (推荐)
+    </button>
+    <button class="tab-btn" onclick="switchFilter('theme-b')">
+      <span class="color-dot" style="background: #007AFF;"></span>方案 B：深空石板蓝 + 原生系统蓝
+    </button>
+    <button class="tab-btn" onclick="switchFilter('theme-c')">
+      <span class="color-dot" style="background: #EDEDED;"></span>方案 C：暗夜钛金 + 纯粹黑白高光
+    </button>
+  </div>
+
+  <div class="showcase-grid">
+
+    <!-- 0. 当前现状 -->
+    <div class="theme-card theme-current" data-theme="theme-current">
+      <div class="card-header">
+        <div>
+          <div class="card-title">当前现状 (Current)</div>
+          <div class="card-subtitle">中灰底色 (#484848) + 高明度单色草绿 (#2EBD57)</div>
+        </div>
+        <span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #F87171;">视觉缺陷明显</span>
+      </div>
+
+      <!-- 调色板预览 -->
+      <div class="palette-row">
+        <div class="swatch" style="background: #484848; color: #BBB;">#484848 底灰</div>
+        <div class="swatch" style="background: #3A3A3A; color: #888;">#3A3A3A 容器</div>
+        <div class="swatch" style="background: #2EBD57; color: #FFF; font-weight: bold;">#2EBD57 草绿</div>
+        <div class="swatch" style="background: rgba(46, 189, 87, 0.2); color: #2EBD57;">微描边</div>
+      </div>
+
+      <!-- 拟真窗口 -->
+      <div class="mac-window">
+        <div class="window-header">
+          <div class="traffic-lights">
+            <div class="traffic-light traffic-close"></div>
+            <div class="traffic-light traffic-min"></div>
+            <div class="traffic-light traffic-max"></div>
+          </div>
+          <div class="window-title">一念设置 · 插件管理</div>
+        </div>
+
+        <div class="window-body">
+          <div class="launcher-search">
+            <svg class="search-icon" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"></path></svg>
+            <span>搜索插件或功能偏好...</span>
+          </div>
+
+          <div class="list-group">
+            <div class="list-item active">
+              <div class="list-item-left">
+                <div class="list-item-icon">⚡</div>
+                <div>
+                  <div style="font-weight: 600;">超级右键 Finder 集成</div>
+                  <div style="font-size: 11px; opacity: 0.7;">右键快速新建文件与打开终端</div>
+                </div>
+              </div>
+              <div class="toggle on"><div class="toggle-knob"></div></div>
+            </div>
+
+            <div class="list-item">
+              <div class="list-item-left">
+                <div class="list-item-icon" style="background: #555; color: #AAA;">📸</div>
+                <div>
+                  <div style="font-weight: 500;">智能截图与 OCR</div>
+                  <div style="font-size: 11px; opacity: 0.5;">ScreenCaptureKit 本地低延迟捕获</div>
+                </div>
+              </div>
+              <span class="key-badge">⌥ Space</span>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <div class="btn btn-secondary">重置设置</div>
+            <div class="btn btn-primary">立即保存并同步</div>
+          </div>
+        </div>
+      </div>
+
+      <div style="font-size: 12px; color: #94A3B8; line-height: 1.5; background: rgba(0,0,0,0.2); padding: 12px; border-radius: 8px;">
+        <strong>诊断分析：</strong>底色偏泥浆灰，缺乏光学毛玻璃的通透折射；高纯度草绿在暗底上极为刺眼，破坏了 macOS 典雅的桌面体验。
+      </div>
+    </div>
+
+    <!-- 1. 方案 A -->
+    <div class="theme-card theme-a" data-theme="theme-a">
+      <div class="card-header">
+        <div>
+          <div class="card-title">方案 A：深曜黑 + 极光薄荷电翠 (推荐)</div>
+          <div class="card-subtitle">极客高级感 · 冷色相深曜石底 (#0D1017) + 冰爽电翠 (#00E599)</div>
+        </div>
+        <span class="badge" style="background: rgba(0, 229, 153, 0.15); color: #00E599;">RECOMMENDED</span>
+      </div>
+
+      <!-- 调色板预览 -->
+      <div class="palette-row">
+        <div class="swatch" style="background: #0D1017; color: #888;">#0D1017 曜黑</div>
+        <div class="swatch" style="background: #161B22; color: #888;">#161B22 面板</div>
+        <div class="swatch" style="background: #00E599; color: #051A12; font-weight: bold;">#00E599 薄荷</div>
+        <div class="swatch" style="background: rgba(0, 229, 153, 0.15); color: #00E599;">微发光雾</div>
+      </div>
+
+      <!-- 拟真窗口 -->
+      <div class="mac-window">
+        <div class="window-header">
+          <div class="traffic-lights">
+            <div class="traffic-light traffic-close"></div>
+            <div class="traffic-light traffic-min"></div>
+            <div class="traffic-light traffic-max"></div>
+          </div>
+          <div class="window-title">一念设置 · 插件管理</div>
+        </div>
+
+        <div class="window-body">
+          <div class="launcher-search">
+            <svg class="search-icon" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"></path></svg>
+            <span style="color: #64748B;">搜索插件或功能偏好...</span>
+          </div>
+
+          <div class="list-group">
+            <div class="list-item active">
+              <div class="list-item-left">
+                <div class="list-item-icon">⚡</div>
+                <div>
+                  <div style="font-weight: 600; color: #F8FAFC;">超级右键 Finder 集成</div>
+                  <div style="font-size: 11px; color: #94A3B8;">右键快速新建文件与打开终端</div>
+                </div>
+              </div>
+              <div class="toggle on"><div class="toggle-knob"></div></div>
+            </div>
+
+            <div class="list-item">
+              <div class="list-item-left">
+                <div class="list-item-icon" style="background: rgba(255,255,255,0.04); color: #94A3B8; border: 1px solid rgba(255,255,255,0.06);">📸</div>
+                <div>
+                  <div style="font-weight: 500; color: #CBD5E1;">智能截图与 OCR</div>
+                  <div style="font-size: 11px; color: #64748B;">ScreenCaptureKit 本地低延迟捕获</div>
+                </div>
+              </div>
+              <span class="key-badge">⌥ Space</span>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <div class="btn btn-secondary">重置设置</div>
+            <div class="btn btn-primary">立即保存并同步</div>
+          </div>
+        </div>
+      </div>
+
+      <div style="font-size: 12px; color: #94A3B8; line-height: 1.5; background: rgba(0, 229, 153, 0.05); padding: 12px; border-radius: 8px; border: 1px solid rgba(0, 229, 153, 0.1);">
+        <strong>设计亮点：</strong>保留了绿色的品牌辨识度，但提取了科技感的薄荷冷翠色相；底色带有 3% 冷蓝黑沉浸感，极度通透、现代，媲美 Linear / Raycast。
+      </div>
+    </div>
+
+    <!-- 2. 方案 B -->
+    <div class="theme-card theme-b" data-theme="theme-b">
+      <div class="card-header">
+        <div>
+          <div class="card-title">方案 B：深空石板蓝 + 原生系统蓝 (Apple Native)</div>
+          <div class="card-subtitle">macOS 正统原生 · 官方系统蓝 (#007AFF) + 状态分离指示</div>
+        </div>
+        <span class="badge" style="background: rgba(0, 122, 255, 0.15); color: #007AFF;">APPLE PRO</span>
+      </div>
+
+      <!-- 调色板预览 -->
+      <div class="palette-row">
+        <div class="swatch" style="background: #181B22; color: #888;">#181B22 石板蓝</div>
+        <div class="swatch" style="background: #222631; color: #888;">#222631 卡片</div>
+        <div class="swatch" style="background: #007AFF; color: #FFF; font-weight: bold;">#007AFF 原生蓝</div>
+        <div class="swatch" style="background: #34C759; color: #FFF;">#34C759 状态绿</div>
+      </div>
+
+      <!-- 拟真窗口 -->
+      <div class="mac-window">
+        <div class="window-header">
+          <div class="traffic-lights">
+            <div class="traffic-light traffic-close"></div>
+            <div class="traffic-light traffic-min"></div>
+            <div class="traffic-light traffic-max"></div>
+          </div>
+          <div class="window-title">一念设置 · 插件管理</div>
+        </div>
+
+        <div class="window-body">
+          <div class="launcher-search">
+            <svg class="search-icon" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"></path></svg>
+            <span style="color: #6E6E73;">搜索插件或功能偏好...</span>
+          </div>
+
+          <div class="list-group">
+            <div class="list-item active">
+              <div class="list-item-left">
+                <div class="list-item-icon">⚡</div>
+                <div>
+                  <div style="font-weight: 600; color: #FFFFFF;">超级右键 Finder 集成</div>
+                  <div style="font-size: 11px; color: rgba(255,255,255,0.8);">右键快速新建文件与打开终端</div>
+                </div>
+              </div>
+              <div class="toggle on"><div class="toggle-knob"></div></div>
+            </div>
+
+            <div class="list-item">
+              <div class="list-item-left">
+                <div class="list-item-icon" style="background: rgba(255,255,255,0.08); color: #A1A1A6;">📸</div>
+                <div>
+                  <div style="font-weight: 500; color: #E5E5EA;">智能截图与 OCR</div>
+                  <div style="font-size: 11px; color: #86868B;">ScreenCaptureKit 本地低延迟捕获</div>
+                </div>
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span class="status-badge" style="background: rgba(52, 199, 89, 0.15); color: #34C759;">
+                  <span class="status-dot"></span> 运行中
+                </span>
+                <span class="key-badge">⌥ Space</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <div class="btn btn-secondary">重置设置</div>
+            <div class="btn btn-primary">立即保存并同步</div>
+          </div>
+        </div>
+      </div>
+
+      <div style="font-size: 12px; color: #86868B; line-height: 1.5; background: rgba(0, 122, 255, 0.05); padding: 12px; border-radius: 8px; border: 1px solid rgba(0, 122, 255, 0.1);">
+        <strong>设计亮点：</strong>遵循 macOS 官方人机指南。操作强调色用经典蓝，绿色严格退居为“已授权/已启用”的小圆点状态色，主次层次极度清晰。
+      </div>
+    </div>
+
+    <!-- 3. 方案 C -->
+    <div class="theme-card theme-c" data-theme="theme-c">
+      <div class="card-header">
+        <div>
+          <div class="card-title">方案 C：暗夜钛金 + 纯粹黑白高光 (Monochrome)</div>
+          <div class="card-subtitle">极简先锋质感 · 纯黑白灰阶梯 (#111111) + 纯白反色胶囊</div>
+        </div>
+        <span class="badge" style="background: rgba(255, 255, 255, 0.1); color: #EDEDED;">MINIMALIST</span>
+      </div>
+
+      <!-- 调色板预览 -->
+      <div class="palette-row">
+        <div class="swatch" style="background: #111111; color: #888;">#111111 纯暗</div>
+        <div class="swatch" style="background: #242424; color: #888;">#242424 层次</div>
+        <div class="swatch" style="background: #EDEDED; color: #111; font-weight: bold;">#EDEDED 纯白</div>
+        <div class="swatch" style="background: #555555; color: #FFF;">#555555 钛灰</div>
+      </div>
+
+      <!-- 拟真窗口 -->
+      <div class="mac-window">
+        <div class="window-header">
+          <div class="traffic-lights">
+            <div class="traffic-light traffic-close"></div>
+            <div class="traffic-light traffic-min"></div>
+            <div class="traffic-light traffic-max"></div>
+          </div>
+          <div class="window-title">TOUCH PREFERENCES</div>
+        </div>
+
+        <div class="window-body">
+          <div class="launcher-search">
+            <svg class="search-icon" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"></path></svg>
+            <span style="color: #555;">搜索插件或功能偏好...</span>
+          </div>
+
+          <div class="list-group">
+            <div class="list-item active">
+              <div class="list-item-left">
+                <div class="list-item-icon">⚡</div>
+                <div>
+                  <div>超级右键 Finder 集成</div>
+                  <div style="font-size: 11px; opacity: 0.7;">右键快速新建文件与打开终端</div>
+                </div>
+              </div>
+              <div class="toggle on"><div class="toggle-knob"></div></div>
+            </div>
+
+            <div class="list-item">
+              <div class="list-item-left">
+                <div class="list-item-icon">📸</div>
+                <div>
+                  <div style="color: #CCC;">智能截图与 OCR</div>
+                  <div style="font-size: 11px; color: #666;">ScreenCaptureKit 本地低延迟捕获</div>
+                </div>
+              </div>
+              <span class="key-badge">⌥ Space</span>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <div class="btn btn-secondary">重置设置</div>
+            <div class="btn btn-primary">立即保存并同步</div>
+          </div>
+        </div>
+      </div>
+
+      <div style="font-size: 12px; color: #888; line-height: 1.5; background: rgba(255, 255, 255, 0.03); padding: 12px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.06);">
+        <strong>设计亮点：</strong>彻底抛弃多余彩色，采用纯粹黑白高对比与钛金属微质感，类似 Notion、Cron 或 Teenage Engineering 风格，极其纯粹耐看。
+      </div>
+    </div>
+
+  </div>
+
+  <script>
+    function switchFilter(themeClass) {
+      document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
+      event.currentTarget.classList.add('active');
+
+      const cards = document.querySelectorAll('.theme-card');
+      if (themeClass === 'all') {
+        cards.forEach(card => card.classList.remove('hidden'));
+      } else {
+        cards.forEach(card => {
+          if (card.getAttribute('data-theme') === themeClass) {
+            card.classList.remove('hidden');
+          } else {
+            card.classList.add('hidden');
+          }
+        });
+      }
+    }
+
+    // 可交互开关点击演示
+    document.querySelectorAll('.toggle').forEach(toggle => {
+      toggle.addEventListener('click', () => {
+        toggle.classList.toggle('on');
+      });
+    });
+  </script>
+</body>
+</html>

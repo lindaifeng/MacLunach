@@ -1,0 +1,1335 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>一念 (Touch) · Apple 全系列产品工业与系统配色典藏库 (8款)</title>
+  <style>
+    :root {
+      --font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Helvetica Neue", sans-serif;
+    }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-font-smoothing: antialiased;
+    }
+    body {
+      font-family: var(--font-family);
+      background: #000000;
+      color: #F5F5F7;
+      padding: 40px 24px 100px;
+      min-height: 100vh;
+      background-image: radial-gradient(circle at 50% 0%, rgba(50, 56, 68, 0.4) 0%, rgba(0, 0, 0, 0.98) 70%);
+      background-attachment: fixed;
+    }
+    
+    header {
+      text-align: center;
+      max-width: 980px;
+      margin: 0 auto 36px;
+    }
+    .apple-logo {
+      font-size: 32px;
+      margin-bottom: 12px;
+      display: inline-block;
+      color: #F5F5F7;
+    }
+    header h1 {
+      font-size: 38px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      margin-bottom: 12px;
+      background: linear-gradient(180deg, #FFFFFF 0%, #A1A1A6 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    header p {
+      color: #86868B;
+      font-size: 15px;
+      line-height: 1.6;
+      max-width: 760px;
+      margin: 0 auto;
+    }
+
+    /* 顶部切换栏 */
+    .tab-bar {
+      display: flex;
+      justify-content: center;
+      gap: 8px;
+      margin-bottom: 36px;
+      flex-wrap: wrap;
+      max-width: 1400px;
+      margin-left: auto;
+      margin-right: auto;
+    }
+    .tab-btn {
+      background: rgba(255, 255, 255, 0.05);
+      backdrop-filter: blur(20px);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      color: #A1A1A6;
+      padding: 8px 16px;
+      border-radius: 980px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .tab-btn:hover {
+      background: rgba(255, 255, 255, 0.12);
+      color: #F5F5F7;
+    }
+    .tab-btn.active {
+      background: #F5F5F7;
+      color: #000000;
+      font-weight: 600;
+      border-color: #F5F5F7;
+      box-shadow: 0 4px 20px rgba(255, 255, 255, 0.25);
+    }
+    .color-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+
+    /* 网格容器 */
+    .showcase-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(440px, 1fr));
+      gap: 32px;
+      max-width: 1480px;
+      margin: 0 auto;
+    }
+
+    .apple-card {
+      background: rgba(24, 24, 28, 0.65);
+      backdrop-filter: blur(40px) saturate(180%);
+      border-radius: 22px;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      padding: 24px;
+      box-shadow: 0 24px 50px rgba(0, 0, 0, 0.6);
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.3s ease;
+    }
+    .apple-card:hover {
+      border-color: rgba(255, 255, 255, 0.2);
+      transform: translateY(-3px);
+    }
+
+    .card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+      padding-bottom: 16px;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      padding: 4px 10px;
+      border-radius: 980px;
+      text-transform: uppercase;
+    }
+    .card-title {
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      margin-bottom: 4px;
+      color: #F5F5F7;
+    }
+    .card-subtitle {
+      font-size: 12.5px;
+      color: #86868B;
+      line-height: 1.4;
+    }
+
+    /* 调色盘色卡 */
+    .swatches-bar {
+      display: flex;
+      gap: 6px;
+    }
+    .swatch-item {
+      flex: 1;
+      height: 32px;
+      border-radius: 7px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      font-size: 9.5px;
+      font-family: -apple-system-monospaced, monospace;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    /* 苹果标准拟真 macOS 窗口组件 */
+    .mac-window {
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: 0 20px 45px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(255, 255, 255, 0.12);
+      display: flex;
+      flex-direction: column;
+      font-size: 13px;
+    }
+    .window-header {
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      position: relative;
+    }
+    .traffic-lights {
+      display: flex;
+      gap: 7px;
+    }
+    .traffic-light {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+    }
+    .traffic-close { background: #FF5F57; }
+    .traffic-min { background: #FEB024; }
+    .traffic-max { background: #28C840; }
+    .window-title {
+      font-size: 12px;
+      font-weight: 500;
+      flex: 1;
+      text-align: center;
+      margin-right: 48px;
+    }
+
+    .window-body {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* 启动器 Spotlight 搜索框 */
+    .launcher-search {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .search-icon {
+      width: 15px;
+      height: 15px;
+      opacity: 0.6;
+    }
+
+    /* 卡片组 */
+    .item-card {
+      border-radius: 10px;
+      padding: 11px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .item-left {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+    }
+    .item-icon-box {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+    }
+    .item-title {
+      font-weight: 600;
+      font-size: 13px;
+      margin-bottom: 2px;
+    }
+    .item-desc {
+      font-size: 11px;
+      line-height: 1.3;
+    }
+
+    /* 苹果官方标准 Toggle 开关 */
+    .apple-toggle {
+      width: 40px;
+      height: 24px;
+      border-radius: 12px;
+      position: relative;
+      cursor: pointer;
+      transition: background-color 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .toggle-knob {
+      width: 20px;
+      height: 20px;
+      background: #FFFFFF;
+      border-radius: 50%;
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+    }
+    .apple-toggle.on .toggle-knob {
+      transform: translateX(16px);
+    }
+
+    /* 按钮组 */
+    .btn-row {
+      display: flex;
+      gap: 10px;
+      margin-top: 4px;
+    }
+    .apple-btn {
+      flex: 1;
+      padding: 8px 14px;
+      border-radius: 980px;
+      font-size: 12px;
+      font-weight: 500;
+      text-align: center;
+      cursor: pointer;
+      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    .apple-btn:active {
+      transform: scale(0.98);
+    }
+
+    /* 快捷键键帽 */
+    .keycap {
+      font-size: 10.5px;
+      padding: 3px 8px;
+      border-radius: 5px;
+      font-family: -apple-system-monospaced, ui-monospace, monospace;
+      font-weight: 500;
+    }
+
+    /* 状态指示徽章 */
+    .status-pill {
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 980px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-weight: 500;
+    }
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+    }
+
+    /* ------------------------------------------------------------- */
+    /* 1. 【macOS Sequoia 旗舰深空灰】(Apple Space Gray Pro) */
+    /* ------------------------------------------------------------- */
+    .theme-sequoia .mac-window {
+      background: rgba(30, 30, 32, 0.88);
+      backdrop-filter: blur(50px) saturate(190%);
+      color: #FFFFFF;
+      box-shadow: 0 30px 70px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.15);
+    }
+    .theme-sequoia .window-header {
+      background: rgba(255, 255, 255, 0.03);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-sequoia .window-title { color: #A1A1A6; }
+    .theme-sequoia .launcher-search {
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: #FFFFFF;
+    }
+    .theme-sequoia .item-card {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-sequoia .item-card.active {
+      background: rgba(10, 132, 255, 0.18);
+      border-color: rgba(10, 132, 255, 0.4);
+    }
+    .theme-sequoia .item-icon-box {
+      background: linear-gradient(180deg, #0A84FF 0%, #0066CC 100%);
+      color: #FFFFFF;
+    }
+    .theme-sequoia .apple-toggle { background: rgba(120, 120, 128, 0.32); }
+    .theme-sequoia .apple-toggle.on {
+      background: #0A84FF;
+      box-shadow: 0 2px 10px rgba(10, 132, 255, 0.4);
+    }
+    .theme-sequoia .btn-primary { background: #0A84FF; color: #FFFFFF; }
+    .theme-sequoia .btn-secondary {
+      background: rgba(255, 255, 255, 0.08);
+      color: #E5E5EA;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-sequoia .keycap {
+      background: rgba(255, 255, 255, 0.08);
+      color: #D1D1D6;
+    }
+    .theme-sequoia .item-desc { color: #8E8E93; }
+
+    /* ------------------------------------------------------------- */
+    /* 2. 【Apple 原色钛金属 · 典雅星光】(Natural Titanium & Starlight) */
+    /* ------------------------------------------------------------- */
+    .theme-titanium .mac-window {
+      background: rgba(28, 27, 26, 0.9);
+      backdrop-filter: blur(45px) saturate(160%);
+      color: #F7F5F2;
+      box-shadow: 0 30px 70px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+    }
+    .theme-titanium .window-header {
+      background: rgba(255, 255, 255, 0.02);
+      border-bottom: 1px solid rgba(220, 214, 204, 0.08);
+    }
+    .theme-titanium .window-title { color: #A8A29E; }
+    .theme-titanium .launcher-search {
+      background: rgba(18, 17, 16, 0.5);
+      border: 1px solid rgba(220, 214, 204, 0.12);
+      color: #F7F5F2;
+    }
+    .theme-titanium .item-card {
+      background: rgba(255, 255, 255, 0.035);
+      border: 1px solid rgba(220, 214, 204, 0.08);
+    }
+    .theme-titanium .item-card.active {
+      background: rgba(229, 179, 116, 0.1);
+      border-color: rgba(229, 179, 116, 0.4);
+    }
+    .theme-titanium .item-icon-box {
+      background: linear-gradient(180deg, #D4AF37 0%, #A67C1E 100%);
+      color: #FFFFFF;
+    }
+    .theme-titanium .apple-toggle { background: rgba(120, 120, 128, 0.32); }
+    .theme-titanium .apple-toggle.on {
+      background: #E5B374;
+      box-shadow: 0 2px 12px rgba(229, 179, 116, 0.35);
+    }
+    .theme-titanium .btn-primary { background: #E5B374; color: #211B14; font-weight: 600; }
+    .theme-titanium .btn-secondary {
+      background: rgba(255, 255, 255, 0.06);
+      color: #D6D3D1;
+      border: 1px solid rgba(220, 214, 204, 0.1);
+    }
+    .theme-titanium .keycap {
+      background: rgba(255, 255, 255, 0.06);
+      color: #E7E5E4;
+    }
+    .theme-titanium .item-desc { color: #A8A29E; }
+
+    /* ------------------------------------------------------------- */
+    /* 3. 【Apple 官方生态森林绿】(Apple Ecology Green) */
+    /* ------------------------------------------------------------- */
+    .theme-apple-green .mac-window {
+      background: rgba(23, 27, 24, 0.9);
+      backdrop-filter: blur(48px) saturate(180%);
+      color: #FFFFFF;
+      box-shadow: 0 30px 70px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.15);
+    }
+    .theme-apple-green .window-header {
+      background: rgba(255, 255, 255, 0.02);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-apple-green .window-title { color: #8E9B90; }
+    .theme-apple-green .launcher-search {
+      background: rgba(12, 16, 13, 0.6);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      color: #FFFFFF;
+    }
+    .theme-apple-green .item-card {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-apple-green .item-card.active {
+      background: rgba(48, 209, 88, 0.14);
+      border-color: rgba(48, 209, 88, 0.4);
+    }
+    .theme-apple-green .item-icon-box {
+      background: linear-gradient(180deg, #30D158 0%, #248A3D 100%);
+      color: #FFFFFF;
+    }
+    .theme-apple-green .apple-toggle { background: rgba(120, 120, 128, 0.32); }
+    .theme-apple-green .apple-toggle.on {
+      background: #30D158;
+      box-shadow: 0 2px 12px rgba(48, 209, 88, 0.4);
+    }
+    .theme-apple-green .btn-primary { background: #30D158; color: #05260C; font-weight: 600; }
+    .theme-apple-green .btn-secondary {
+      background: rgba(255, 255, 255, 0.08);
+      color: #D1DED3;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-apple-green .keycap {
+      background: rgba(48, 209, 88, 0.08);
+      color: #30D158;
+    }
+    .theme-apple-green .item-desc { color: #8E9B90; }
+
+    /* ------------------------------------------------------------- */
+    /* 4. 【Apple Watch Ultra 极限竞技橙】(Apple Watch Ultra Orange) */
+    /* ------------------------------------------------------------- */
+    .theme-ultra-orange .mac-window {
+      background: rgba(22, 22, 24, 0.92);
+      backdrop-filter: blur(50px) saturate(180%);
+      color: #FFFFFF;
+      box-shadow: 0 30px 70px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.15);
+    }
+    .theme-ultra-orange .window-header {
+      background: rgba(255, 255, 255, 0.02);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-ultra-orange .window-title { color: #9E9EA4; }
+    .theme-ultra-orange .launcher-search {
+      background: rgba(0, 0, 0, 0.4);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      color: #FFFFFF;
+    }
+    .theme-ultra-orange .item-card {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-ultra-orange .item-card.active {
+      background: rgba(255, 107, 0, 0.14);
+      border-color: rgba(255, 107, 0, 0.45);
+    }
+    .theme-ultra-orange .item-icon-box {
+      background: linear-gradient(180deg, #FF6B00 0%, #D95300 100%);
+      color: #FFFFFF;
+      box-shadow: 0 2px 10px rgba(255, 107, 0, 0.35);
+    }
+    .theme-ultra-orange .apple-toggle { background: rgba(120, 120, 128, 0.32); }
+    .theme-ultra-orange .apple-toggle.on {
+      background: #FF6B00; /* Apple Watch Ultra 官方标志橙 */
+      box-shadow: 0 2px 12px rgba(255, 107, 0, 0.45);
+    }
+    .theme-ultra-orange .btn-primary {
+      background: #FF6B00;
+      color: #FFFFFF;
+      font-weight: 600;
+      box-shadow: 0 3px 12px rgba(255, 107, 0, 0.35);
+    }
+    .theme-ultra-orange .btn-secondary {
+      background: rgba(255, 255, 255, 0.08);
+      color: #E5E5EA;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-ultra-orange .keycap {
+      background: rgba(255, 107, 0, 0.1);
+      color: #FF7E26;
+    }
+    .theme-ultra-orange .item-desc { color: #8E8E93; }
+
+    /* ------------------------------------------------------------- */
+    /* 5. 【Apple 暗夜午夜蓝】(Midnight Navy & Ice Blue) */
+    /* ------------------------------------------------------------- */
+    .theme-midnight .mac-window {
+      background: rgba(18, 22, 32, 0.92); /* MacBook Air 午夜深海蓝黑 */
+      backdrop-filter: blur(50px) saturate(190%);
+      color: #FFFFFF;
+      box-shadow: 0 30px 70px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.15);
+    }
+    .theme-midnight .window-header {
+      background: rgba(255, 255, 255, 0.02);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-midnight .window-title { color: #8A99AD; }
+    .theme-midnight .launcher-search {
+      background: rgba(10, 13, 20, 0.6);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      color: #FFFFFF;
+    }
+    .theme-midnight .item-card {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-midnight .item-card.active {
+      background: rgba(64, 156, 255, 0.15);
+      border-color: rgba(64, 156, 255, 0.4);
+    }
+    .theme-midnight .item-icon-box {
+      background: linear-gradient(180deg, #409CFF 0%, #1A6FD1 100%);
+      color: #FFFFFF;
+    }
+    .theme-midnight .apple-toggle { background: rgba(120, 120, 128, 0.32); }
+    .theme-midnight .apple-toggle.on {
+      background: #409CFF;
+      box-shadow: 0 2px 12px rgba(64, 156, 255, 0.4);
+    }
+    .theme-midnight .btn-primary { background: #409CFF; color: #FFFFFF; }
+    .theme-midnight .btn-secondary {
+      background: rgba(255, 255, 255, 0.08);
+      color: #D1DDEB;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-midnight .keycap {
+      background: rgba(64, 156, 255, 0.1);
+      color: #6DB3FF;
+    }
+    .theme-midnight .item-desc { color: #8A99AD; }
+
+    /* ------------------------------------------------------------- */
+    /* 6. 【Apple 灵动暗紫 · 梦幻深邃】(Deep Purple Pro) */
+    /* ------------------------------------------------------------- */
+    .theme-deep-purple .mac-window {
+      background: rgba(24, 20, 30, 0.92); /* iPhone 14 Pro 标志暗紫 */
+      backdrop-filter: blur(50px) saturate(180%);
+      color: #FFFFFF;
+      box-shadow: 0 30px 70px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.15);
+    }
+    .theme-deep-purple .window-header {
+      background: rgba(255, 255, 255, 0.02);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-deep-purple .window-title { color: #A493B2; }
+    .theme-deep-purple .launcher-search {
+      background: rgba(14, 11, 18, 0.6);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      color: #FFFFFF;
+    }
+    .theme-deep-purple .item-card {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-deep-purple .item-card.active {
+      background: rgba(175, 82, 222, 0.15);
+      border-color: rgba(175, 82, 222, 0.4);
+    }
+    .theme-deep-purple .item-icon-box {
+      background: linear-gradient(180deg, #BF5AF2 0%, #8944AB 100%);
+      color: #FFFFFF;
+    }
+    .theme-deep-purple .apple-toggle { background: rgba(120, 120, 128, 0.32); }
+    .theme-deep-purple .apple-toggle.on {
+      background: #BF5AF2; /* Apple System Purple */
+      box-shadow: 0 2px 12px rgba(191, 90, 242, 0.4);
+    }
+    .theme-deep-purple .btn-primary { background: #BF5AF2; color: #FFFFFF; }
+    .theme-deep-purple .btn-secondary {
+      background: rgba(255, 255, 255, 0.08);
+      color: #E2D9EA;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .theme-deep-purple .keycap {
+      background: rgba(191, 90, 242, 0.1);
+      color: #D38CF7;
+    }
+    .theme-deep-purple .item-desc { color: #9A8AAB; }
+
+    /* ------------------------------------------------------------- */
+    /* 7. 【Vision Pro 空间玻璃质感】(visionOS Spatial Glass) */
+    /* ------------------------------------------------------------- */
+    .theme-spatial .mac-window {
+      background: rgba(255, 255, 255, 0.1); /* visionOS 空间多级高反差透明玻璃 */
+      backdrop-filter: blur(65px) saturate(220%);
+      color: #FFFFFF;
+      box-shadow: 0 35px 80px rgba(0, 0, 0, 0.75), inset 0 1px 1px rgba(255, 255, 255, 0.35);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+    }
+    .theme-spatial .window-header {
+      background: rgba(255, 255, 255, 0.04);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    }
+    .theme-spatial .window-title { color: #E1E1E6; }
+    .theme-spatial .launcher-search {
+      background: rgba(255, 255, 255, 0.1);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      color: #FFFFFF;
+      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.3);
+    }
+    .theme-spatial .item-card {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+    .theme-spatial .item-card.active {
+      background: rgba(255, 255, 255, 0.2);
+      border-color: rgba(255, 255, 255, 0.4);
+    }
+    .theme-spatial .item-icon-box {
+      background: rgba(255, 255, 255, 0.25);
+      color: #FFFFFF;
+      border: 1px solid rgba(255, 255, 255, 0.3);
+    }
+    .theme-spatial .apple-toggle { background: rgba(255, 255, 255, 0.2); }
+    .theme-spatial .apple-toggle.on {
+      background: #FFFFFF;
+      box-shadow: 0 2px 14px rgba(255, 255, 255, 0.5);
+    }
+    .theme-spatial .apple-toggle.on .toggle-knob {
+      background: #000000;
+    }
+    .theme-spatial .btn-primary {
+      background: #FFFFFF;
+      color: #000000;
+      font-weight: 600;
+      box-shadow: 0 4px 16px rgba(255, 255, 255, 0.3);
+    }
+    .theme-spatial .btn-secondary {
+      background: rgba(255, 255, 255, 0.1);
+      color: #FFFFFF;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+    }
+    .theme-spatial .keycap {
+      background: rgba(255, 255, 255, 0.12);
+      color: #FFFFFF;
+    }
+    .theme-spatial .item-desc { color: #B0B0B5; }
+
+    /* ------------------------------------------------------------- */
+    /* 8. 【Apple Studio 晶莹冰晶白昼】(Apple Studio Light Glass) */
+    /* ------------------------------------------------------------- */
+    .theme-light-glass .mac-window {
+      background: rgba(255, 255, 255, 0.78);
+      backdrop-filter: blur(50px) saturate(200%);
+      color: #1D1D1F;
+      box-shadow: 0 30px 70px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      border: 1px solid rgba(0, 0, 0, 0.08);
+    }
+    .theme-light-glass .window-header {
+      background: rgba(0, 0, 0, 0.02);
+      border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+    }
+    .theme-light-glass .window-title { color: #6E6E73; }
+    .theme-light-glass .launcher-search {
+      background: rgba(255, 255, 255, 0.9);
+      border: 1px solid rgba(0, 0, 0, 0.08);
+      color: #1D1D1F;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+    }
+    .theme-light-glass .item-card {
+      background: rgba(255, 255, 255, 0.55);
+      border: 1px solid rgba(0, 0, 0, 0.06);
+    }
+    .theme-light-glass .item-card.active {
+      background: rgba(0, 122, 255, 0.09);
+      border-color: rgba(0, 122, 255, 0.35);
+    }
+    .theme-light-glass .item-icon-box {
+      background: linear-gradient(180deg, #007AFF 0%, #0056B3 100%);
+      color: #FFFFFF;
+    }
+    .theme-light-glass .apple-toggle { background: rgba(120, 120, 128, 0.2); }
+    .theme-light-glass .apple-toggle.on {
+      background: #007AFF;
+      box-shadow: 0 2px 10px rgba(0, 122, 255, 0.35);
+    }
+    .theme-light-glass .btn-primary {
+      background: #007AFF;
+      color: #FFFFFF;
+      box-shadow: 0 2px 8px rgba(0, 122, 255, 0.3);
+    }
+    .theme-light-glass .btn-secondary {
+      background: rgba(0, 0, 0, 0.05);
+      color: #1D1D1F;
+      border: 1px solid rgba(0, 0, 0, 0.08);
+    }
+    .theme-light-glass .keycap {
+      background: rgba(0, 0, 0, 0.05);
+      color: #48484A;
+    }
+    .theme-light-glass .item-desc { color: #86868B; }
+
+    /* 控制隐藏 */
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="apple-logo"></div>
+    <h1>Apple 全系列产品工业与系统配色典藏库</h1>
+    <p>提炼自 MacBook Pro 深空黑、iPhone 16 Pro 原色钛金、Apple Watch Ultra 极限橙、visionOS 空间玻璃等顶级硬件语言，共 8 套极高质感方案供您检阅与抉择。</p>
+  </header>
+
+  <!-- 选项卡切换 -->
+  <div class="tab-bar">
+    <button class="tab-btn active" onclick="switchAppleTheme('all')">全部同屏对比 (All)</button>
+    <button class="tab-btn" onclick="switchAppleTheme('theme-sequoia')">
+      <span class="color-dot" style="background: #0A84FF;"></span>1. macOS Sequoia 深空灰 (经典标准)
+    </button>
+    <button class="tab-btn" onclick="switchAppleTheme('theme-titanium')">
+      <span class="color-dot" style="background: #E5B374;"></span>2. Apple 原色钛金属 · 典雅星光 (奢华温润)
+    </button>
+    <button class="tab-btn" onclick="switchAppleTheme('theme-apple-green')">
+      <span class="color-dot" style="background: #30D158;"></span>3. Apple 官方生态森林绿 (健康纯正)
+    </button>
+    <button class="tab-btn" onclick="switchAppleTheme('theme-ultra-orange')">
+      <span class="color-dot" style="background: #FF6B00;"></span>4. Apple Watch Ultra 极限橙 (先锋动感)
+    </button>
+    <button class="tab-btn" onclick="switchAppleTheme('theme-midnight')">
+      <span class="color-dot" style="background: #409CFF;"></span>5. MacBook Air 暗夜午夜蓝 (冷冽深邃)
+    </button>
+    <button class="tab-btn" onclick="switchAppleTheme('theme-deep-purple')">
+      <span class="color-dot" style="background: #BF5AF2;"></span>6. iPhone Pro 灵动暗紫 (典雅神秘)
+    </button>
+    <button class="tab-btn" onclick="switchAppleTheme('theme-spatial')">
+      <span class="color-dot" style="background: #FFFFFF;"></span>7. Vision Pro 空间通透玻璃 (未来极简)
+    </button>
+    <button class="tab-btn" onclick="switchAppleTheme('theme-light-glass')">
+      <span class="color-dot" style="background: #FFFFFF; border: 1px solid #999;"></span>8. Studio Display 水晶浅色 (通透白昼)
+    </button>
+  </div>
+
+  <div class="showcase-grid">
+
+    <!-- 1. macOS Sequoia 深空灰 -->
+    <div class="apple-card theme-sequoia" data-theme="theme-sequoia">
+      <div class="card-header">
+        <div>
+          <div class="card-title">1. macOS Sequoia 旗舰深空灰</div>
+          <div class="card-subtitle">系统设置权威标杆 · 液态视网膜暗室毛玻璃 + Apple System Blue</div>
+        </div>
+        <span class="badge" style="background: rgba(10, 132, 255, 0.15); color: #0A84FF;">macOS 官方标准</span>
+      </div>
+      <div class="swatches-bar">
+        <div class="swatch-item" style="background: #1E1E20; color: #A1A1A6;">#1E1E20 底色</div>
+        <div class="swatch-item" style="background: #2C2C2E; color: #A1A1A6;">#2C2C2E 容器</div>
+        <div class="swatch-item" style="background: #0A84FF; color: #FFF; font-weight: 600;">#0A84FF 苹果蓝</div>
+        <div class="swatch-item" style="background: #34C759; color: #FFF;">#34C759 状态绿</div>
+      </div>
+      <div class="mac-window">
+        <div class="window-header">
+          <div class="traffic-lights">
+            <div class="traffic-light traffic-close"></div>
+            <div class="traffic-light traffic-min"></div>
+            <div class="traffic-light traffic-max"></div>
+          </div>
+          <div class="window-title">一念偏好设置 · 超级右键</div>
+        </div>
+        <div class="window-body">
+          <div class="launcher-search">
+            <svg class="search-icon" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"></path></svg>
+            <span style="color: #636366;">在 Finder 中快速唤起动作...</span>
+          </div>
+          <div class="item-card active">
+            <div class="item-left">
+              <div class="item-icon-box">⚡</div>
+              <div>
+                <div class="item-title">在终端中打开当前目录</div>
+                <div class="item-desc">支持 Ghostty, iTerm2, Warp, Terminal</div>
+              </div>
+            </div>
+            <div class="apple-toggle on"><div class="toggle-knob"></div></div>
+          </div>
+          <div class="item-card">
+            <div class="item-left">
+              <div class="item-icon-box" style="background: rgba(255,255,255,0.08); color: #8E8E93;">📸</div>
+              <div>
+                <div class="item-title">屏幕捕获与即时 OCR</div>
+                <div class="item-desc">调用 ScreenCaptureKit 本地毫秒级抓取</div>
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="status-pill" style="background: rgba(52, 199, 89, 0.15); color: #34C759;">
+                <span class="status-dot" style="background: #34C759;"></span> 已授权
+              </span>
+              <span class="keycap">⌥ Space</span>
+            </div>
+          </div>
+          <div class="btn-row">
+            <div class="apple-btn btn-secondary">还原默认值</div>
+            <div class="apple-btn btn-primary">完成配置</div>
+          </div>
+        </div>
+      </div>
+      <div style="font-size: 12px; color: #8E8E93; line-height: 1.5; background: rgba(255,255,255,0.02); padding: 12px; border-radius: 10px;">
+        <strong>适用群体：</strong>喜欢与苹果原厂系统高度融合的果粉，百看不腻，沉稳可靠。
+      </div>
+    </div>
+
+    <!-- 2. Apple 原色钛金属 · 典雅星光 -->
+    <div class="apple-card theme-titanium" data-theme="theme-titanium">
+      <div class="card-header">
+        <div>
+          <div class="card-title">2. Apple 原色钛金属 · 典雅星光</div>
+          <div class="card-subtitle">iPhone 16 Pro 硬件级 · 钛金属微暖暗相 + 典雅星光 Accent</div>
+        </div>
+        <span class="badge" style="background: rgba(229, 179, 116, 0.15); color: #E5B374;">PRO 硬件级</span>
+      </div>
+      <div class="swatches-bar">
+        <div class="swatch-item" style="background: #1C1B1A; color: #A8A29E;">#1C1B1A 钛黑</div>
+        <div class="swatch-item" style="background: #2B2826; color: #A8A29E;">#2B2826 钛灰</div>
+        <div class="swatch-item" style="background: #E5B374; color: #211B14; font-weight: 600;">#E5B374 星光金</div>
+        <div class="swatch-item" style="background: rgba(229, 179, 116, 0.2); color: #E5B374;">钛金属倒角</div>
+      </div>
+      <div class="mac-window">
+        <div class="window-header">
+          <div class="traffic-lights">
+            <div class="traffic-light traffic-close"></div>
+            <div class="traffic-light traffic-min"></div>
+            <div class="traffic-light traffic-max"></div>
+          </div>
+          <div class="window-title">一念偏好设置 · 超级右键</div>
+        </div>
+        <div class="window-body">
+          <div class="launcher-search">
+            <svg class="search-icon" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"></path></svg>
+            <span style="color: #78716C;">在 Finder 中快速唤起动作...</span>
+          </div>
+          <div class="item-card active">
+            <div class="item-left">
+              <div class="item-icon-box">⚡</div>
+              <div>
+                <div class="item-title">在终端中打开当前目录</div>
+                <div class="item-desc">支持 Ghostty, iTerm2, Warp, Terminal</div>
+              </div>
+            </div>
+            <div class="apple-toggle on"><div class="toggle-knob"></div></div>
+          </div>
+          <div class="item-card">
+            <div class="item-left">
+              <div class="item-icon-box" style="background: rgba(255,255,255,0.06); color: #A8A29E;">📸</div>
+              <div>
+                <div class="item-title">屏幕捕获与即时 OCR</div>
+                <div class="item-desc">调用 ScreenCaptureKit 本地毫秒级抓取</div>
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="status-pill" style="background: rgba(229, 179, 116, 0.15); color: #E5B374;">
+                <span class="status-dot" style="background: #E5B374;"></span> 已就绪
+              </span>
+              <span class="keycap">⌥ Space</span>
+            </div>
+          </div>
+          <div class="btn-row">
+            <div class="apple-btn btn-secondary">还原默认值</div>
+            <div class="apple-btn btn-primary">完成配置</div>
+          </div>
+        </div>
+      </div>
+      <div style="font-size: 12px; color: #A8A29E; line-height: 1.5; background: rgba(229, 179, 116, 0.04); padding: 12px; border-radius: 10px;">
+        <strong>适用群体：</strong>偏好高雅奢华、微暖大地色相的高级感用户，杜绝生硬冰冷。
+      </div>
+    </div>
+
+    <!-- 3. Apple 官方生态森林绿 -->
+    <div class="apple-card theme-apple-green" data-theme="theme-apple-green">
+      <div class="card-header">
+        <div>
+          <div class="card-title">3. Apple 官方生态森林绿</div>
+          <div class="card-subtitle">Apple Health / Fitness 权威绿色规范 (#30D158)，洗净生硬土味</div>
+        </div>
+        <span class="badge" style="background: rgba(48, 209, 88, 0.15); color: #30D158;">APPLE GREEN PRO</span>
+      </div>
+      <div class="swatches-bar">
+        <div class="swatch-item" style="background: #171B18; color: #8E9B90;">#171B18 松夜黑</div>
+        <div class="swatch-item" style="background: #202722; color: #8E9B90;">#202722 暗绿石</div>
+        <div class="swatch-item" style="background: #30D158; color: #05260C; font-weight: 600;">#30D158 苹果绿</div>
+        <div class="swatch-item" style="background: #248A3D; color: #FFF;">#248A3D 森林绿</div>
+      </div>
+      <div class="mac-window">
+        <div class="window-header">
+          <div class="traffic-lights">
+            <div class="traffic-light traffic-close"></div>
+            <div class="traffic-light traffic-min"></div>
+            <div class="traffic-light traffic-max"></div>
+          </div>
+          <div class="window-title">一念偏好设置 · 超级右键</div>
+        </div>
+        <div class="window-body">
+          <div class="launcher-search">
+            <svg class="search-icon" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"></path></svg>
+            <span style="color: #5B685D;">在 Finder 中快速唤起动作...</span>
+          </div>
+          <div class="item-card active">
+            <div class="item-left">
+              <div class="item-icon-box">⚡</div>
+              <div>
+                <div class="item-title">在终端中打开当前目录</div>
+                <div class="item-desc">支持 Ghostty, iTerm2, Warp, Terminal</div>
+              </div>
+            </div>
+            <div class="apple-toggle on"><div class="toggle-knob"></div></div>
+          </div>
+          <div class="item-card">
+            <div class="item-left">
+              <div class="item-icon-box" style="background: rgba(255,255,255,0.06); color: #8E9B90;">📸</div>
+              <div>
+                <div class="item-title">屏幕捕获与即时 OCR</div>
+                <div class="item-desc">调用 ScreenCaptureKit 本地毫秒级抓取</div>
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="status-pill" style="background: rgba(48, 209, 88, 0.15); color: #30D158;">
+                <span class="status-dot" style="background: #30D158;"></span> 保护开启
+              </span>
+              <span class="keycap">⌥ Space</span>
+            </div>
+          </div>
+          <div class="btn-row">
+            <div class="apple-btn btn-secondary">还原默认值</div>
+            <div class="apple-btn btn-primary">完成配置</div>
+          </div>
+        </div>
+      </div>
+      <div style="font-size: 12px; color: #8E9B90; line-height: 1.5; background: rgba(48, 209, 88, 0.04); padding: 12px; border-radius: 10px;">
+        <strong>适用群体：</strong>喜欢绿色生命力但希望彻底洗去廉价感的首选，Apple 官方正统纯绿。
+      </div>
+    </div>
+
+    <!-- 4. Apple Watch Ultra 极限竞技橙 -->
+    <div class="apple-card theme-ultra-orange" data-theme="theme-ultra-orange">
+      <div class="card-header">
+        <div>
+          <div class="card-title">4. Apple Watch Ultra 极限竞技橙</div>
+          <div class="card-subtitle">Apple Watch Ultra 标志性操作按钮橙 (#FF6B00) + 黑色高密度钛壳</div>
+        </div>
+        <span class="badge" style="background: rgba(255, 107, 0, 0.15); color: #FF6B00;">ULTRA ACTION</span>
+      </div>
+      <div class="swatches-bar">
+        <div class="swatch-item" style="background: #161618; color: #9E9EA4;">#161618 钛壳黑</div>
+        <div class="swatch-item" style="background: #252528; color: #9E9EA4;">#252528 雕刻灰</div>
+        <div class="swatch-item" style="background: #FF6B00; color: #FFF; font-weight: 600;">#FF6B00 竞技橙</div>
+        <div class="swatch-item" style="background: #D95300; color: #FFF;">#D95300 深橙</div>
+      </div>
+      <div class="mac-window">
+        <div class="window-header">
+          <div class="traffic-lights">
+            <div class="traffic-light traffic-close"></div>
+            <div class="traffic-light traffic-min"></div>
+            <div class="traffic-light traffic-max"></div>
+          </div>
+          <div class="window-title">一念偏好设置 · 超级右键</div>
+        </div>
+        <div class="window-body">
+          <div class="launcher-search">
+            <svg class="search-icon" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"></path></svg>
+            <span style="color: #66666E;">在 Finder 中快速唤起动作...</span>
+          </div>
+          <div class="item-card active">
+            <div class="item-left">
+              <div class="item-icon-box">⚡</div>
+              <div>
+                <div class="item-title">在终端中打开当前目录</div>
+                <div class="item-desc">支持 Ghostty, iTerm2, Warp, Terminal</div>
+              </div>
+            </div>
+            <div class="apple-toggle on"><div class="toggle-knob"></div></div>
+          </div>
+          <div class="item-card">
+            <div class="item-left">
+              <div class="item-icon-box" style="background: rgba(255,255,255,0.06); color: #8E8E93;">📸</div>
+              <div>
+                <div class="item-title">屏幕捕获与即时 OCR</div>
+                <div class="item-desc">调用 ScreenCaptureKit 本地毫秒级抓取</div>
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="status-pill" style="background: rgba(255, 107, 0, 0.15); color: #FF7E26;">
+                <span class="status-dot" style="background: #FF7E26;"></span> 待命运行
+              </span>
+              <span class="keycap">⌥ Space</span>
+            </div>
+          </div>
+          <div class="btn-row">
+            <div class="apple-btn btn-secondary">还原默认值</div>
+            <div class="apple-btn btn-primary">完成配置</div>
+          </div>
+        </div>
+      </div>
+      <div style="font-size: 12px; color: #8E8E93; line-height: 1.5; background: rgba(255, 107, 0, 0.04); padding: 12px; border-radius: 10px;">
+        <strong>适用群体：</strong>追求极高能量感、户外硬核与先锋工业风的用户，活力极强。
+      </div>
+    </div>
+
+    <!-- 5. MacBook Air 暗夜午夜蓝 -->
+    <div class="apple-card theme-midnight" data-theme="theme-midnight">
+      <div class="card-header">
+        <div>
+          <div class="card-title">5. MacBook Air 暗夜午夜蓝</div>
+          <div class="card-subtitle">MacBook Air Midnight 标志深海蓝黑 (#121620) + 晶莹冰蓝 Accent</div>
+        </div>
+        <span class="badge" style="background: rgba(64, 156, 255, 0.15); color: #409CFF;">MIDNIGHT NAVY</span>
+      </div>
+      <div class="swatches-bar">
+        <div class="swatch-item" style="background: #121620; color: #8A99AD;">#121620 午夜</div>
+        <div class="swatch-item" style="background: #1C2333; color: #8A99AD;">#1C2333 深海</div>
+        <div class="swatch-item" style="background: #409CFF; color: #FFF; font-weight: 600;">#409CFF 冰蓝</div>
+        <div class="swatch-item" style="background: #1A6FD1; color: #FFF;">#1A6FD1 稳健</div>
+      </div>
+      <div class="mac-window">
+        <div class="window-header">
+          <div class="traffic-lights">
+            <div class="traffic-light traffic-close"></div>
+            <div class="traffic-light traffic-min"></div>
+            <div class="traffic-light traffic-max"></div>
+          </div>
+          <div class="window-title">一念偏好设置 · 超级右键</div>
+        </div>
+        <div class="window-body">
+          <div class="launcher-search">
+            <svg class="search-icon" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"></path></svg>
+            <span style="color: #58677B;">在 Finder 中快速唤起动作...</span>
+          </div>
+          <div class="item-card active">
+            <div class="item-left">
+              <div class="item-icon-box">⚡</div>
+              <div>
+                <div class="item-title">在终端中打开当前目录</div>
+                <div class="item-desc">支持 Ghostty, iTerm2, Warp, Terminal</div>
+              </div>
+            </div>
+            <div class="apple-toggle on"><div class="toggle-knob"></div></div>
+          </div>
+          <div class="item-card">
+            <div class="item-left">
+              <div class="item-icon-box" style="background: rgba(255,255,255,0.06); color: #8A99AD;">📸</div>
+              <div>
+                <div class="item-title">屏幕捕获与即时 OCR</div>
+                <div class="item-desc">调用 ScreenCaptureKit 本地毫秒级抓取</div>
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="status-pill" style="background: rgba(64, 156, 255, 0.15); color: #6DB3FF;">
+                <span class="status-dot" style="background: #6DB3FF;"></span> 已就绪
+              </span>
+              <span class="keycap">⌥ Space</span>
+            </div>
+          </div>
+          <div class="btn-row">
+            <div class="apple-btn btn-secondary">还原默认值</div>
+            <div class="apple-btn btn-primary">完成配置</div>
+          </div>
+        </div>
+      </div>
+      <div style="font-size: 12px; color: #8A99AD; line-height: 1.5; background: rgba(64, 156, 255, 0.04); padding: 12px; border-radius: 10px;">
+        <strong>适用群体：</strong>喜欢比普通深空灰更深邃、更富有冷夜科技暗涌的用户，极具沉浸感。
+      </div>
+    </div>
+
+    <!-- 6. iPhone Pro 灵动暗紫 -->
+    <div class="apple-card theme-deep-purple" data-theme="theme-deep-purple">
+      <div class="card-header">
+        <div>
+          <div class="card-title">6. iPhone Pro 灵动暗紫</div>
+          <div class="card-subtitle">iPhone 14 Pro 旗舰暗紫 (#18141E) + 苹果 System Purple (#BF5AF2)</div>
+        </div>
+        <span class="badge" style="background: rgba(191, 90, 242, 0.15); color: #BF5AF2;">DEEP PURPLE</span>
+      </div>
+      <div class="swatches-bar">
+        <div class="swatch-item" style="background: #18141E; color: #A493B2;">#18141E 暗夜紫</div>
+        <div class="swatch-item" style="background: #251D2E; color: #A493B2;">#251D2E 暮紫</div>
+        <div class="swatch-item" style="background: #BF5AF2; color: #FFF; font-weight: 600;">#BF5AF2 灵动紫</div>
+        <div class="swatch-item" style="background: #8944AB; color: #FFF;">#8944AB 典雅</div>
+      </div>
+      <div class="mac-window">
+        <div class="window-header">
+          <div class="traffic-lights">
+            <div class="traffic-light traffic-close"></div>
+            <div class="traffic-light traffic-min"></div>
+            <div class="traffic-light traffic-max"></div>
+          </div>
+          <div class="window-title">一念偏好设置 · 超级右键</div>
+        </div>
+        <div class="window-body">
+          <div class="launcher-search">
+            <svg class="search-icon" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"></path></svg>
+            <span style="color: #6C5E78;">在 Finder 中快速唤起动作...</span>
+          </div>
+          <div class="item-card active">
+            <div class="item-left">
+              <div class="item-icon-box">⚡</div>
+              <div>
+                <div class="item-title">在终端中打开当前目录</div>
+                <div class="item-desc">支持 Ghostty, iTerm2, Warp, Terminal</div>
+              </div>
+            </div>
+            <div class="apple-toggle on"><div class="toggle-knob"></div></div>
+          </div>
+          <div class="item-card">
+            <div class="item-left">
+              <div class="item-icon-box" style="background: rgba(255,255,255,0.06); color: #A493B2;">📸</div>
+              <div>
+                <div class="item-title">屏幕捕获与即时 OCR</div>
+                <div class="item-desc">调用 ScreenCaptureKit 本地毫秒级抓取</div>
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="status-pill" style="background: rgba(191, 90, 242, 0.15); color: #D38CF7;">
+                <span class="status-dot" style="background: #D38CF7;"></span> 运行中
+              </span>
+              <span class="keycap">⌥ Space</span>
+            </div>
+          </div>
+          <div class="btn-row">
+            <div class="apple-btn btn-secondary">还原默认值</div>
+            <div class="apple-btn btn-primary">完成配置</div>
+          </div>
+        </div>
+      </div>
+      <div style="font-size: 12px; color: #9A8AAB; line-height: 1.5; background: rgba(191, 90, 242, 0.04); padding: 12px; border-radius: 10px;">
+        <strong>适用群体：</strong>喜欢神秘、典雅且艺术气质浓郁的视觉体验。
+      </div>
+    </div>
+
+    <!-- 7. Vision Pro 空间玻璃质感 -->
+    <div class="apple-card theme-spatial" data-theme="theme-spatial">
+      <div class="card-header">
+        <div>
+          <div class="card-title">7. Vision Pro 空间通透玻璃</div>
+          <div class="card-subtitle">visionOS 核心设计语言 · 极度通透悬浮玻璃 + 纯白高光微雕倒角</div>
+        </div>
+        <span class="badge" style="background: rgba(255, 255, 255, 0.15); color: #FFFFFF;">VISION OS</span>
+      </div>
+      <div class="swatches-bar">
+        <div class="swatch-item" style="background: rgba(255,255,255,0.1); color: #FFF;">悬浮玻璃</div>
+        <div class="swatch-item" style="background: rgba(255,255,255,0.2); color: #FFF;">聚焦光斑</div>
+        <div class="swatch-item" style="background: #FFFFFF; color: #000; font-weight: 600;">#FFFFFF 纯白</div>
+        <div class="swatch-item" style="background: rgba(0,0,0,0.5); color: #FFF;">环境暗底</div>
+      </div>
+      <div class="mac-window">
+        <div class="window-header">
+          <div class="traffic-lights">
+            <div class="traffic-light traffic-close"></div>
+            <div class="traffic-light traffic-min"></div>
+            <div class="traffic-light traffic-max"></div>
+          </div>
+          <div class="window-title">一念偏好设置 · 超级右键</div>
+        </div>
+        <div class="window-body">
+          <div class="launcher-search">
+            <svg class="search-icon" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"></path></svg>
+            <span style="color: #A1A1A6;">在 Finder 中快速唤起动作...</span>
+          </div>
+          <div class="item-card active">
+            <div class="item-left">
+              <div class="item-icon-box">⚡</div>
+              <div>
+                <div class="item-title">在终端中打开当前目录</div>
+                <div class="item-desc">支持 Ghostty, iTerm2, Warp, Terminal</div>
+              </div>
+            </div>
+            <div class="apple-toggle on"><div class="toggle-knob"></div></div>
+          </div>
+          <div class="item-card">
+            <div class="item-left">
+              <div class="item-icon-box">📸</div>
+              <div>
+                <div class="item-title">屏幕捕获与即时 OCR</div>
+                <div class="item-desc">调用 ScreenCaptureKit 本地毫秒级抓取</div>
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="status-pill" style="background: rgba(255, 255, 255, 0.15); color: #FFFFFF;">
+                <span class="status-dot" style="background: #FFFFFF;"></span> 空间感知
+              </span>
+              <span class="keycap">⌥ Space</span>
+            </div>
+          </div>
+          <div class="btn-row">
+            <div class="apple-btn btn-secondary">还原默认值</div>
+            <div class="apple-btn btn-primary">完成配置</div>
+          </div>
+        </div>
+      </div>
+      <div style="font-size: 12px; color: #B0B0B5; line-height: 1.5; background: rgba(255, 255, 255, 0.04); padding: 12px; border-radius: 10px;">
+        <strong>适用群体：</strong>追求未来空间计算与纯粹悬浮光感的用户，极轻盈、纯粹。
+      </div>
+    </div>
+
+    <!-- 8. Studio Display 水晶浅色 -->
+    <div class="apple-card theme-light-glass" data-theme="theme-light-glass">
+      <div class="card-header">
+        <div>
+          <div class="card-title">8. Studio Display 水晶白昼</div>
+          <div class="card-subtitle">Apple Studio Display 纯净通透感 · 78% 浅色水晶毛玻璃 + 原生系统蓝</div>
+        </div>
+        <span class="badge" style="background: rgba(0, 0, 0, 0.08); color: #1D1D1F;">STUDIO PURE</span>
+      </div>
+      <div class="swatches-bar">
+        <div class="swatch-item" style="background: #FFFFFF; color: #1D1D1F; font-weight: 600;">#FFFFFF 水晶</div>
+        <div class="swatch-item" style="background: #F5F5F7; color: #6E6E73;">#F5F5F7 浅石</div>
+        <div class="swatch-item" style="background: #007AFF; color: #FFF; font-weight: 600;">#007AFF 原生蓝</div>
+        <div class="swatch-item" style="background: #E5E5EA; color: #1D1D1F;">#E5E5EA 描边</div>
+      </div>
+      <div class="mac-window">
+        <div class="window-header">
+          <div class="traffic-lights">
+            <div class="traffic-light traffic-close"></div>
+            <div class="traffic-light traffic-min"></div>
+            <div class="traffic-light traffic-max"></div>
+          </div>
+          <div class="window-title">一念偏好设置 · 超级右键</div>
+        </div>
+        <div class="window-body">
+          <div class="launcher-search">
+            <svg class="search-icon" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clip-rule="evenodd"></path></svg>
+            <span style="color: #8E8E93;">在 Finder 中快速唤起动作...</span>
+          </div>
+          <div class="item-card active">
+            <div class="item-left">
+              <div class="item-icon-box">⚡</div>
+              <div>
+                <div class="item-title">在终端中打开当前目录</div>
+                <div class="item-desc">支持 Ghostty, iTerm2, Warp, Terminal</div>
+              </div>
+            </div>
+            <div class="apple-toggle on"><div class="toggle-knob"></div></div>
+          </div>
+          <div class="item-card">
+            <div class="item-left">
+              <div class="item-icon-box" style="background: rgba(0,0,0,0.06); color: #6E6E73;">📸</div>
+              <div>
+                <div class="item-title">屏幕捕获与即时 OCR</div>
+                <div class="item-desc">调用 ScreenCaptureKit 本地毫秒级抓取</div>
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="status-pill" style="background: rgba(52, 199, 89, 0.15); color: #28CD41;">
+                <span class="status-dot" style="background: #28CD41;"></span> 已授权
+              </span>
+              <span class="keycap">⌥ Space</span>
+            </div>
+          </div>
+          <div class="btn-row">
+            <div class="apple-btn btn-secondary">还原默认值</div>
+            <div class="apple-btn btn-primary">完成配置</div>
+          </div>
+        </div>
+      </div>
+      <div style="font-size: 12px; color: #6E6E73; line-height: 1.5; background: rgba(0,0,0,0.03); padding: 12px; border-radius: 10px;">
+        <strong>适用群体：</strong>喜欢明亮日间办公环境的用户，通透纯粹，像一块无瑕水晶。
+      </div>
+    </div>
+
+  </div>
+
+  <script>
+    function switchAppleTheme(themeClass) {
+      document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
+      event.currentTarget.classList.add('active');
+
+      const cards = document.querySelectorAll('.apple-card');
+      if (themeClass === 'all') {
+        cards.forEach(card => card.classList.remove('hidden'));
+      } else {
+        cards.forEach(card => {
+          if (card.getAttribute('data-theme') === themeClass) {
+            card.classList.remove('hidden');
+          } else {
+            card.classList.add('hidden');
+          }
+        });
+      }
+    }
+
+    // Toggle 点击交互动画
+    document.querySelectorAll('.apple-toggle').forEach(toggle => {
+      toggle.addEventListener('click', () => {
+        toggle.classList.toggle('on');
+      });
+    });
+  </script>
+</body>
+</html>

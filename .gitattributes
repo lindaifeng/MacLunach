@@ -1,0 +1,15 @@
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.icns binary
+*.dmg binary
+*.zip binary
+*.pdf binary
+*.mp4 binary
+*.mov binary
+
+*.pbxproj linguist-generated=true
+Package.resolved linguist-generated=true
