@@ -18,7 +18,7 @@ macOS 上的启动器与截图工具：一个快捷键唤起搜索，一次拖�
 
 ## 安装
 
-1. 从 [Releases](https://github.com/lindaifeng/MacLunach/releases) 下载最新的 `一念-x.y.z-macOS.dmg`。
+1. 从 [Releases](https://github.com/lindaifeng/MacLunach/releases) 下载最新的 `Yinian-x.y.z-macOS.dmg`。
 2. 打开 DMG，把「一念」拖入「应用程序」文件夹。
 3. 首次打开时，macOS 会提示「无法验证开发者」，这是未使用 Apple 开发者证书签名的正常结果：
    - 打开「系统设置」→「隐私与安全性」；
@@ -34,7 +34,7 @@ macOS 上的启动器与截图工具：一个快捷键唤起搜索，一次拖�
 每个 Release 都会附上 DMG 的 SHA256。下载后可在终端核对：
 
 ```sh
-shasum -a 256 ~/Downloads/一念-1.0.0-macOS.dmg
+shasum -a 256 ~/Downloads/Yinian-1.0.0-macOS.dmg
 ```
 
 结果应与 Release 页面公布的值一致。不一致时请重新下载，不要安装。
