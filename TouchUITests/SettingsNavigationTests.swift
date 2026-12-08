@@ -118,11 +118,13 @@ final class SettingsNavigationTests: XCTestCase {
         app.launch()
 
         app.buttons["settings.appearance"].click()
-        XCTAssertTrue(app.buttons["settings.theme.default"].waitForExistence(timeout: 2))
-        XCTAssertTrue(app.buttons["settings.theme.night"].exists)
-        XCTAssertTrue(app.buttons["settings.theme.graphite"].exists)
-        XCTAssertTrue(app.buttons["settings.theme.day"].exists)
-        XCTAssertTrue(app.sliders["settings.theme.opacity"].exists)
+        XCTAssertTrue(app.buttons["settings.theme.glacier-dark"].waitForExistence(timeout: 2))
+        XCTAssertTrue(app.buttons["settings.theme.glacier-light"].exists)
+        XCTAssertTrue(app.buttons["settings.theme.bronze-dark"].exists)
+        XCTAssertTrue(app.buttons["settings.theme.bronze-light"].exists)
+        XCTAssertTrue(app.buttons["settings.theme.sage-dark"].exists)
+        XCTAssertTrue(app.buttons["settings.theme.sage-light"].exists)
+        XCTAssertTrue(app.descendants(matching: .any)["settings.theme.opacity"].exists)
         XCTAssertTrue(app.staticTexts["settings.theme.opacity.value"].exists)
     }
 }

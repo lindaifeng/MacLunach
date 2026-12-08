@@ -15,21 +15,34 @@ final class SearchFlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["feature.me.touch.finder"].waitForExistence(timeout: 2))
     }
 
-    func testTabPreservesQueryAndSearchesFiles() throws {
+    func testTabEntersActionsBeforeFilesAndRestoresApplicationQuery() throws {
         let app = launchFixture()
-        let searchField = focusedSearchField(in: app)
-        paste("design", into: searchField)
-
+        let field = focusedSearchField(in: app)
+        paste("finder", into: field)
+        XCTAssertTrue(app.staticTexts["Finder"].waitForExistence(timeout: 2))
         app.typeKey(.tab, modifierFlags: [])
-
+        XCTAssertTrue(app.buttons["search.mode.action"].isSelected)
+        app.typeKey(.tab, modifierFlags: [])
+        XCTAssertTrue(app.buttons["search.mode.file"].isSelected)
+        paste("design", into: field)
         XCTAssertTrue(app.staticTexts["Design Brief.txt"].waitForExistence(timeout: 2))
-        XCTAssertEqual(searchField.value as? String, "design")
+        app.typeKey(.tab, modifierFlags: [])
+        XCTAssertTrue(app.buttons["search.mode.application"].isSelected)
+        XCTAssertEqual(field.value as? String, "finder")
+    }
+
+    func testTypingImmediatelyAfterLaunchSearchesApplications() throws {
+        let app = launchFixture()
+        XCTAssertTrue(app.textFields["search.query"].waitForExistence(timeout: 2))
+        app.typeText("finder")
+        XCTAssertTrue(app.staticTexts["Finder"].waitForExistence(timeout: 2))
+        XCTAssertTrue(app.buttons["search.mode.application"].isSelected)
     }
 
     func testSpaceCanBeTypedInMultiwordFileQueryBeforeArrowNavigation() throws {
         let app = launchFixture()
         let searchField = focusedSearchField(in: app)
-        app.typeKey(.tab, modifierFlags: [])
+        app.buttons["search.mode.file"].click()
 
         paste("design", into: searchField)
         app.typeKey(.space, modifierFlags: [])
@@ -67,7 +80,7 @@ final class SearchFlowTests: XCTestCase {
     func testFailedFileOpenKeepsLauncherVisibleAndShowsRecoverableError() throws {
         let app = launchFixture(failingAction: "open")
         let searchField = focusedSearchField(in: app)
-        app.typeKey(.tab, modifierFlags: [])
+        app.buttons["search.mode.file"].click()
         paste("design", into: searchField)
         XCTAssertTrue(app.staticTexts["Design Brief.txt"].waitForExistence(timeout: 2))
 
@@ -86,7 +99,7 @@ final class SearchFlowTests: XCTestCase {
     func testNoResultsOffersSwitchSettingsAndRebuildActions() throws {
         let app = launchFixture()
         let searchField = focusedSearchField(in: app)
-        app.typeKey(.tab, modifierFlags: [])
+        app.buttons["search.mode.file"].click()
         searchField.typeText("definitely-no-match")
 
         XCTAssertTrue(app.staticTexts["没有找到匹配结果"].waitForExistence(timeout: 2))
@@ -120,7 +133,7 @@ final class SearchFlowTests: XCTestCase {
         let logURL = actionLogURL()
         let app = launchFixture(actionLogURL: logURL)
         let searchField = focusedSearchField(in: app)
-        app.typeKey(.tab, modifierFlags: [])
+        app.buttons["search.mode.file"].click()
         paste("design", into: searchField)
         XCTAssertTrue(app.staticTexts["Design Brief.txt"].waitForExistence(timeout: 2))
 

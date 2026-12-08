@@ -112,6 +112,7 @@ final class ScreenshotSelectionTests: XCTestCase {
         let app = launchSelectionFixture(outputURL: outputURL)
         let overlays = selectionOverlays(in: app)
         XCTAssertEqual(overlays.count, NSScreen.screens.count)
+        XCTAssertFalse(app.buttons["launcher.settings"].exists)
 
         app.typeKey(.enter, modifierFlags: [])
         XCTAssertTrue(overlays.firstMatch.exists)
@@ -119,6 +120,7 @@ final class ScreenshotSelectionTests: XCTestCase {
 
         app.typeKey(.escape, modifierFlags: [])
         XCTAssertTrue(waitUntil(timeout: 2) { !overlays.firstMatch.exists })
+        XCTAssertFalse(app.buttons["launcher.settings"].exists)
         XCTAssertFalse(FileManager.default.fileExists(atPath: outputURL.path))
     }
 

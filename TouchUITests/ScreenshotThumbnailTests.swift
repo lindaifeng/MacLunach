@@ -24,7 +24,7 @@ final class ScreenshotThumbnailTests: XCTestCase {
         XCTAssertGreaterThan(thumbnail.frame.height, 0)
 
         thumbnail.rightClick()
-        for title in ["保存", "另存为…", "文字识别", "钉住截图", "复制", "删除"] {
+        for title in ["保存…", "文字识别", "钉住截图", "复制", "删除"] {
             XCTAssertTrue(app.menuItems[title].waitForExistence(timeout: 1), "缺少右键菜单项：\(title)")
         }
         app.typeKey(.escape, modifierFlags: [])

@@ -358,6 +358,9 @@ final class LauncherSmokeTests: XCTestCase {
         app.launchArguments = ["--show-markdown"]
         app.launch()
 
+        XCTAssertFalse(app.textViews["markdown.source"].exists)
+        XCTAssertTrue(app.buttons["markdown.mode.reading"].exists)
+        app.buttons["markdown.mode.split"].click()
         let source = app.textViews["markdown.source"]
         XCTAssertTrue(source.waitForExistence(timeout: 2))
         XCTAssertTrue(app.buttons["markdown.open-document"].exists)
@@ -365,28 +368,30 @@ final class LauncherSmokeTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["markdown.character-count"].exists)
 
         app.buttons["markdown.mode.reading"].click()
-        XCTAssertTrue(app.scrollViews["markdown.rendered"].waitForExistence(timeout: 1))
+        XCTAssertTrue(app.otherElements["markdown.rendered"].waitForExistence(timeout: 1))
         XCTAssertFalse(app.textViews["markdown.source"].exists)
 
         app.buttons["markdown.mode.editing"].click()
         XCTAssertTrue(app.textViews["markdown.source"].waitForExistence(timeout: 1))
-        XCTAssertFalse(app.scrollViews["markdown.rendered"].exists)
+        XCTAssertFalse(app.otherElements["markdown.rendered"].exists)
 
         app.buttons["markdown.mode.split"].click()
         XCTAssertTrue(app.textViews["markdown.source"].waitForExistence(timeout: 1))
-        XCTAssertTrue(app.scrollViews["markdown.rendered"].waitForExistence(timeout: 1))
+        XCTAssertTrue(app.otherElements["markdown.rendered"].waitForExistence(timeout: 1))
 
         source.click()
         app.typeKey("a", modifierFlags: .command)
         source.typeText("\n\n# 实时预览")
         XCTAssertTrue((source.value as? String)?.contains("实时预览") == true)
-        let rendered = app.scrollViews["markdown.rendered"]
+        let rendered = app.otherElements["markdown.rendered"]
         XCTAssertTrue(rendered.exists)
         XCTAssertTrue((rendered.value as? String)?.contains("实时预览") == true)
 
         app.typeKey("a", modifierFlags: .command)
         app.typeKey("c", modifierFlags: .command)
         app.buttons["新建"].click()
+        XCTAssertTrue(app.otherElements["markdown.unsaved-confirmation"].waitForExistence(timeout: 2))
+        app.buttons["不保存"].click()
         let emptySource = app.textViews["markdown.source"]
         XCTAssertTrue(emptySource.waitForExistence(timeout: 1))
         emptySource.click()
@@ -410,6 +415,8 @@ final class LauncherSmokeTests: XCTestCase {
         app.launchArguments = ["--show-markdown"]
         app.launch()
 
+        XCTAssertTrue(app.buttons["markdown.mode.split"].waitForExistence(timeout: 2))
+        app.buttons["markdown.mode.split"].click()
         let source = app.textViews["markdown.source"]
         let divider = app.otherElements["markdown.split-divider"]
         let closeButton = app.buttons["markdown.window.close"]
@@ -440,7 +447,7 @@ final class LauncherSmokeTests: XCTestCase {
         let searchField = app.textFields["search.query"]
         searchField.click()
         searchField.typeText("finder")
-        app.typeKey(.tab, modifierFlags: [])
+        app.buttons["search.mode.file"].click()
 
         let fileMode = app.buttons["search.mode.file"]
         let selected = XCTNSPredicateExpectation(
@@ -448,6 +455,8 @@ final class LauncherSmokeTests: XCTestCase {
             object: fileMode
         )
         XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 2), .completed)
+        XCTAssertEqual(searchField.value as? String, "")
+        app.buttons["search.mode.application"].click()
         XCTAssertEqual(searchField.value as? String, "finder")
     }
 
