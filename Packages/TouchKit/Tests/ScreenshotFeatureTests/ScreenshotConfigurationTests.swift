@@ -65,7 +65,7 @@ import TouchFeatureAPI
     )
     #expect(configuration.afterCaptureAction == .copyAndShowThumbnail)
     #expect(configuration.copiesToClipboard)
-    #expect(configuration.showsFloatingThumbnail)
+    #expect(!configuration.showsFloatingThumbnail)
     #expect(configuration.history.isEnabled)
     #expect(configuration.history.retentionDays == 30)
     #expect(configuration.history.maximumItemCount == 500)
@@ -94,4 +94,27 @@ import TouchFeatureAPI
         .arrow, .line, .rectangle, .ellipse, .pen, .highlighter,
         .text, .stepNumber, .mosaic, .blur, .magnifier, .crop
     ]))
+}
+
+@Test func screenshotFileNamesExpandTemplateUsingCaptureDate() {
+    let configuration = ScreenshotFeatureConfiguration(namingTemplate: "工作-{date}-{time}")
+    #expect(configuration.suggestedFileName(fileExtension: "png", at: Date(timeIntervalSince1970: 0), timeZone: TimeZone(secondsFromGMT: 0)!) == "工作-1970-01-01-00-00-00.png")
+}
+
+@Test func screenshotFileNamesCannotEscapeChosenDirectory() {
+    let configuration = ScreenshotFeatureConfiguration(namingTemplate: "../../文件:/子\\目录\n{date}")
+    let name = configuration.suggestedFileName(fileExtension: "png", at: Date(timeIntervalSince1970: 0), timeZone: TimeZone(secondsFromGMT: 0)!)
+    #expect(!name.contains("/"))
+    #expect(!name.contains("\\"))
+    #expect(!name.contains(":") && !name.contains("\n"))
+    #expect(URL(fileURLWithPath: "/tmp/export").appendingPathComponent(name).deletingLastPathComponent().path == "/tmp/export")
+}
+
+@Test func screenshotFileNamesHandleEmptyAndOversizedTemplates() {
+    let empty = ScreenshotFeatureConfiguration(namingTemplate: " ../: ")
+    #expect(empty.suggestedFileName(fileExtension: "png").hasPrefix("一念-"))
+    let large = ScreenshotFeatureConfiguration(namingTemplate: String(repeating: "截图", count: 200))
+    let name = large.suggestedFileName(fileExtension: "jpeg")
+    #expect(name.utf8.count <= 185)
+    #expect(name.hasSuffix(".jpeg"))
 }

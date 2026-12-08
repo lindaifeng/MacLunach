@@ -139,6 +139,7 @@ enum SelectionToolbarItem: String, CaseIterable, Equatable, Sendable {
     case beautify
     case scrollingCapture
     case gifRecording
+    case colorPicker
     case recognizeText
     case translate
     case pin
@@ -171,6 +172,7 @@ enum SelectionToolbarItem: String, CaseIterable, Equatable, Sendable {
         .beautify,
         .scrollingCapture,
         .gifRecording,
+        .colorPicker,
         .recognizeText,
         .translate,
         .pin,
@@ -220,6 +222,7 @@ enum SelectionToolbarItem: String, CaseIterable, Equatable, Sendable {
         case .beautify: "美化"
         case .scrollingCapture: "滚动截图"
         case .gifRecording: "GIF 录制"
+        case .colorPicker: "取色 RGB / HEX"
         case .recognizeText: "文字识别"
         case .translate: "翻译"
         case .pin: "钉至桌面"
@@ -271,7 +274,7 @@ enum SelectionToolbarItem: String, CaseIterable, Equatable, Sendable {
             .effect
         case .scrollingCapture, .gifRecording:
             .captureExtension
-        case .recognizeText, .translate:
+        case .colorPicker, .recognizeText, .translate:
             .recognition
         case .pin, .cancel, .save, .copy:
             .completion
@@ -296,6 +299,7 @@ enum SelectionToolbarItem: String, CaseIterable, Equatable, Sendable {
         case .beautify: "wand.and.stars"
         case .scrollingCapture: "scroll"
         case .gifRecording: "record.circle"
+        case .colorPicker: "eyedropper"
         case .recognizeText: "text.viewfinder"
         case .translate: "character.book.closed"
         case .pin: "pin"

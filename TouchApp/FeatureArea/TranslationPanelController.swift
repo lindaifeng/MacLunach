@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import NaturalLanguage
 import Security
 import SwiftUI
@@ -41,17 +42,22 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, FeaturePanel
     private let model = TranslationWorkspaceModel()
     private let screenshotCoordinator: any WorkspaceTextCapturing
     private let onPresented: () -> Void
+    private let onCancelCapture: () -> Void
     private let onClose: () -> Void
     private var isPinned = false
+    private var activeCaptureRequestID: UUID?
+    private var preferredDisplayID: UInt32?
 
     init(
         screenshotCoordinator: any WorkspaceTextCapturing,
         themeStore: ThemeStore,
         onPresented: @escaping () -> Void = {},
+        onCancelCapture: @escaping () -> Void = {},
         onClose: @escaping () -> Void
     ) {
         self.screenshotCoordinator = screenshotCoordinator
         self.onPresented = onPresented
+        self.onCancelCapture = onCancelCapture
         self.onClose = onClose
         panel = TranslationPanel(
             contentRect: NSRect(origin: .zero, size: Self.defaultWindowSize),
@@ -70,7 +76,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, FeaturePanel
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isFloatingPanel = false
-        panel.level = .floating
+        panel.level = .normal
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
         panel.minSize = Self.minimumWindowSize
@@ -97,7 +103,8 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, FeaturePanel
         installWindowTopDragRegion(in: panel)
     }
 
-    func show(request: TextTranslationRequest? = nil) {
+    func show(request: TextTranslationRequest? = nil, triggerDisplayID: UInt32? = nil) {
+        preferredDisplayID = triggerDisplayID ?? TouchScreenPlacement.activeDisplayID
         if let request {
             model.accept(request)
             model.beginTranslation()
@@ -105,6 +112,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, FeaturePanel
             return
         }
 
+        panel.orderOut(nil)
         captureInitialText()
     }
 
@@ -137,29 +145,50 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, FeaturePanel
 
     var isPanelVisible: Bool { panel.isVisible }
     var sessionWindow: NSWindow { panel }
-    var remainsVisibleWhenApplicationIsInactive: Bool { isPinned }
+    /// 系统语言包授权 sheet 与 translationd 的首轮初始化都可能让面板暂时失去
+    /// keyWindow。此时若按普通功能窗口收起，会销毁 SwiftUI 的 translationTask
+    /// 视图生命周期，表面上就像下载或翻译“卡住”。
+    var remainsVisibleWhenApplicationIsInactive: Bool {
+        // `prepareTranslation()` 会由 macOS 接管并暂时切换焦点来展示语言包下载
+        // 会话。该阶段若按一次性窗口规则关闭面板，会中断系统会话，甚至让应用
+        // 在没有窗口时退出；下载结束或超时恢复下载入口后再恢复普通失焦关闭规则。
+        isPinned || model.requiresSystemLanguagePackDownload || panel.attachedSheet != nil
+    }
+    var closesWhenApplicationIsInactive: Bool { true }
 
     func windowWillClose(_ notification: Notification) {
+        activeCaptureRequestID = nil
         screenshotCoordinator.cancelWorkspaceTextCapture()
+        model.prepareForClose()
+        clearPinnedState()
         onClose()
     }
     func windowDidResignKey(_ notification: Notification) {
-        dismissFeaturePanelAfterResigningKey(panel, keepsVisible: isPinned)
+        dismissFeaturePanelAfterResigningKey(
+            panel,
+            keepsVisible: remainsVisibleWhenApplicationIsInactive
+        )
     }
 
     private func presentPanel() {
         cancelFeaturePanelDismissal(panel)
-        panel.center()
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        let targetScreen = TouchScreenPlacement.screen(displayID: preferredDisplayID)
+        TouchScreenPlacement.center(panel, on: targetScreen)
+        presentFeaturePanelWindow(panel)
         onPresented()
     }
 
     private func captureInitialText() {
+        let captureRequestID = UUID()
+        activeCaptureRequestID = captureRequestID
+        let targetDisplayID = preferredDisplayID ?? TouchScreenPlacement.activeDisplayID
         Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await screenshotCoordinator.captureTextForWorkspace()
+                let result = try await TouchScreenPlacement.$hotKeyDisplayID.withValue(targetDisplayID) {
+                    try await self.screenshotCoordinator.captureTextForWorkspace(preferredDisplayID: targetDisplayID)
+                }
+                guard activeCaptureRequestID == captureRequestID else { return }
                 model.accept(.init(
                     text: result.text,
                     source: .screenCapture,
@@ -167,37 +196,72 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, FeaturePanel
                 ))
                 model.beginTranslation()
                 presentPanel()
+            } catch is CancellationError {
+                guard activeCaptureRequestID == captureRequestID else { return }
+                // 用户主动取消框选时，一次性任务彻底结束，直接让位恢复原应用，绝不重新唤出启动器
+                onCancelCapture()
+            } catch let error as ScreenTextCaptureError where error == .cancelled {
+                guard activeCaptureRequestID == captureRequestID else { return }
+                onCancelCapture()
             } catch {
+                guard activeCaptureRequestID == captureRequestID else { return }
                 model.captureFailed(error)
-                onClose()
+                presentTextCaptureErrorHUD(error)
+                onCancelCapture()
             }
         }
     }
 
     private func captureText() {
+        // 新一轮框选代表用户已放弃旧翻译请求。先清空会话，防止旧任务在框选期间
+        // 回写译文，也让 SwiftUI 正确解除旧的 translationTask 配置。
+        model.prepareForRecapture()
+        let captureRequestID = UUID()
+        activeCaptureRequestID = captureRequestID
         panel.orderOut(nil)
+        let targetDisplayID = preferredDisplayID ?? TouchScreenPlacement.activeDisplayID
         Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await screenshotCoordinator.captureTextForWorkspace()
+                let result = try await TouchScreenPlacement.$hotKeyDisplayID.withValue(targetDisplayID) {
+                    try await self.screenshotCoordinator.captureTextForWorkspace(preferredDisplayID: targetDisplayID)
+                }
+                guard activeCaptureRequestID == captureRequestID else { return }
                 model.accept(.init(text: result.text, source: .screenCapture, recognizedLanguageCode: result.recognizedLanguageCode))
                 model.beginTranslation()
+            } catch is CancellationError {
+                guard activeCaptureRequestID == captureRequestID else { return }
+                model.captureCancelled()
+            } catch let error as ScreenTextCaptureError where error == .cancelled {
+                guard activeCaptureRequestID == captureRequestID else { return }
+                model.captureCancelled()
             } catch {
+                guard activeCaptureRequestID == captureRequestID else { return }
                 model.captureFailed(error)
             }
+            guard activeCaptureRequestID == captureRequestID else { return }
             presentPanel()
         }
     }
 
     private func setPinned(_ isPinned: Bool) {
         self.isPinned = isPinned
+        model.isPinned = isPinned
         panel.isFloatingPanel = isPinned
-        panel.level = isPinned ? .statusBar : .floating
+        panel.level = isPinned ? .statusBar : .normal
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = isPinned
             ? [.canJoinAllSpaces, .fullScreenAuxiliary]
             : []
         panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func clearPinnedState() {
+        isPinned = false
+        model.isPinned = false
+        panel.isFloatingPanel = false
+        panel.level = .normal
+        panel.collectionBehavior = []
     }
 
     private func resizePanel(toPreferredHeight preferredHeight: CGFloat) {
@@ -245,6 +309,26 @@ struct TranslationSessionRequest: Equatable, Sendable {
     let allowsLanguagePackDownload: Bool
 }
 
+/// 翻译服务运行在独立的系统进程中。日志只记录请求标识和语言组合，不记录用户
+/// 选中的截图文字，方便定位卡在哪一阶段的同时不把内容写入系统日志。
+private func logTranslationLifecycle(
+    _ stage: String,
+    request: TranslationSessionRequest? = nil,
+    detail: String = ""
+) {
+    let identifier = request.map { String($0.id.uuidString.prefix(8)) } ?? "-"
+    let languagePair = request.map {
+        "\($0.sourceLanguageCode ?? "auto")->\($0.targetLanguageCode)"
+    } ?? "-"
+    NSLog(
+        "[Translation] stage=%@ request=%@ pair=%@ detail=%@",
+        stage,
+        identifier,
+        languagePair,
+        detail
+    )
+}
+
 struct TranslationLanguagePackPrompt: Equatable, Sendable {
     let title: String
     let message: String
@@ -285,17 +369,49 @@ final class TranslationWorkspaceModel: ObservableObject {
         }
     }
 
-    enum SourceChoice: String, CaseIterable, Identifiable { case automatic = "自动识别"; case chinese = "中文"; case english = "English"; case japanese = "日本語"; var id: String { rawValue }
-        var languageCode: String? { switch self { case .automatic: nil; case .chinese: "zh-Hans"; case .english: "en"; case .japanese: "ja" } }
+    enum SourceChoice: String, CaseIterable, Identifiable {
+        case automatic = "自动识别"
+        case chinese = "中文"
+        case english = "English"
+        case japanese = "日本語"
+        case korean = "한국어"
+        case french = "Français"
+        case german = "Deutsch"
+        case spanish = "Español"
+        var id: String { rawValue }
+        var languageCode: String? {
+            switch self {
+            case .automatic: nil
+            case .chinese: "zh-Hans"
+            case .english: "en"
+            case .japanese: "ja"
+            case .korean: "ko"
+            case .french: "fr"
+            case .german: "de"
+            case .spanish: "es"
+            }
+        }
     }
     enum TargetChoice: String, CaseIterable, Identifiable { case english = "English"; case chinese = "中文"; case japanese = "日本語"; case korean = "한국어"; case french = "Français"; case german = "Deutsch"; case spanish = "Español"; var id: String { rawValue }
         var languageCode: String { switch self { case .english: "en"; case .chinese: "zh-Hans"; case .japanese: "ja"; case .korean: "ko"; case .french: "fr"; case .german: "de"; case .spanish: "es" } }
     }
 
     @Published var sourceText = ""
+    @Published var isPinned = false
     @Published private(set) var translatedText = ""
-    @Published var sourceChoice: SourceChoice = .automatic
-    @Published var targetChoice: TargetChoice = .english
+    @Published var sourceChoice: SourceChoice = .automatic {
+        didSet {
+            guard sourceChoice != oldValue, !suppressAutomaticLanguageRetranslation else { return }
+            retranslateAfterLanguageSelectionChanged()
+        }
+    }
+    @Published var targetChoice: TargetChoice = .english {
+        didSet {
+            guard targetChoice != oldValue, !suppressAutomaticLanguageRetranslation else { return }
+            retranslateAfterLanguageSelectionChanged()
+        }
+    }
+    private var suppressAutomaticLanguageRetranslation = false
     @Published private(set) var isTranslating = false
     @Published private(set) var statusMessage: String?
     @Published private(set) var statusKind: StatusKind = .ready
@@ -304,23 +420,39 @@ final class TranslationWorkspaceModel: ObservableObject {
     @Published private(set) var languagePackPrompt: TranslationLanguagePackPrompt?
     @Published private(set) var copyConfirmation: String?
     private var copyFeedbackTask: Task<Void, Never>?
+    /// `translationTask` 由 SwiftUI 在下一次视图更新中启动。极少数情况下连续的
+    /// 配置失效/重建会吞掉那一次 action 回调；这个看门狗覆盖“任务根本没启动”，
+    /// 与下面覆盖 `session.translate` 不返回的看门狗分别负责不同阶段。
+    private var translationTaskStartWatchdog: Task<Void, Never>?
+    /// `translationTask` 的首次 action 偶发会被 SwiftUI / Translation 框架吞掉。
+    /// 这不是翻译失败，重建一次配置即可恢复；只自动补投一次，避免系统真的不可用
+    /// 时形成无界重试。
+    private var translationTaskAutomaticRetryCount = 0
+    /// `translationTask` 在配置失效、视图重建时可能重复投递 action。系统
+    /// `prepareTranslation()` 不能并发执行同一个请求；macOS 15.3 会在内部
+    /// preflight 断言并终止宿主应用，因此必须在进入系统 API 前去重。
+    private var startedTranslationTaskRequestID: UUID?
     /// `LanguageAvailability.Status.supported` 表示语言对受支持，但当前设备还没有
-    /// 安装对应的本机语言包。把请求暂存起来，而不是继续挂在 translationTask 上，
-    /// 可以让提示状态稳定显示，同时保证点击“下载语言包”后才重新创建系统会话。
+    /// 安装对应的本机语言包。记录它仅用于下载提示与错误恢复，不能作为后续翻译
+    /// 的短路条件：系统下载可能已在后台完成，下一次必须允许会话重新确认状态。
     private var pendingLanguagePackRequest: TranslationSessionRequest?
-    /// Translation 没有公开可靠的下载进度。记录已经确认“受支持但未安装”的
-    /// 语言对，可以避免用户没有点击下载时，再次进入功能却重新挂起系统会话。
-    /// 只有用户明确点击下载/重新检查后，才允许该语言对再次创建 TranslationSession。
-    private var languagePairsRequiringDownload: Set<TranslationLanguagePair> = []
+    /// 已由系统确认就绪的语言对。截图翻译控制器在应用生命周期内复用，这个缓存
+    /// 让同一语言组合的后续截图跳过慢速 `LanguageAvailability` 查询，直接翻译。
+    /// 若系统删除语言包，`translate` 的失败路径会移除缓存并重新显示下载入口。
+    private var installedLanguagePairs: Set<TranslationLanguagePair> = []
 
     var isSupportedSystem: Bool { ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 15 }
     var hasSourceText: Bool { !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var hasTranslatedText: Bool { !translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var canBeginTranslation: Bool {
-        isSupportedSystem
-            && !isTranslating
-            && hasSourceText
-            && resolvedSourceLanguageCode != targetChoice.languageCode
+        guard isSupportedSystem, !isTranslating, hasSourceText else { return false }
+        if sourceChoice == .automatic { return true }
+        return resolvedSourceLanguageCode != targetChoice.languageCode
+    }
+    /// 系统语言包下载授权会暂时把焦点交给 Translation / App Store 服务。只在
+    /// 该实际下载会话存续期间保留临时翻译窗口，其他失焦场景仍会直接关闭。
+    var requiresSystemLanguagePackDownload: Bool {
+        languagePackPrompt != nil || (isTranslating && sessionRequest?.allowsLanguagePackDownload == true)
     }
 
     var targetEmptyMessage: String {
@@ -353,13 +485,22 @@ final class TranslationWorkspaceModel: ObservableObject {
     }
 
     func accept(_ request: TextTranslationRequest) {
+        cancelTranslationTaskStartWatchdog()
+        translationTaskAutomaticRetryCount = 0
+        startedTranslationTaskRequestID = nil
         sourceText = request.text
-        recognizedLanguageCode = request.recognizedLanguageCode
+        let detected = request.recognizedLanguageCode ?? detectSourceLanguageCode(in: request.text)
+        recognizedLanguageCode = detected
         sourceChoice = .automatic
-        if normalizedLanguageCode(request.recognizedLanguageCode) == "en" {
-            targetChoice = .chinese
+        if let detected {
+            let normalized = normalizedLanguageCode(detected)
+            if normalized == "zh" || normalized == "zh-hans" || normalized == "zh-hant" {
+                targetChoice = .english
+            } else {
+                targetChoice = .chinese
+            }
         } else {
-            targetChoice = .english
+            targetChoice = .chinese
         }
         translatedText = ""
         languagePackPrompt = nil
@@ -374,8 +515,55 @@ final class TranslationWorkspaceModel: ObservableObject {
     }
 
     func captureFailed(_ error: Error) {
+        cancelTranslationTaskStartWatchdog()
+        translationTaskAutomaticRetryCount = 0
+        startedTranslationTaskRequestID = nil
+        sessionRequest = nil
+        pendingLanguagePackRequest = nil
+        languagePackPrompt = nil
+        isTranslating = false
         statusMessage = error.localizedDescription
         statusKind = .error
+        logTranslationLifecycle("capture-failed", detail: error.localizedDescription)
+    }
+
+    func captureCancelled() {
+        statusMessage = hasTranslatedText ? "已取消重新截图" : nil
+        statusKind = hasTranslatedText ? .success : .ready
+        logTranslationLifecycle("capture-cancelled")
+    }
+
+    func prepareForRecapture() {
+        guard sessionRequest != nil || isTranslating || languagePackPrompt != nil else { return }
+        logTranslationLifecycle("recapture-cancelled-current-request", request: sessionRequest)
+        cancelTranslationTaskStartWatchdog()
+        translationTaskAutomaticRetryCount = 0
+        startedTranslationTaskRequestID = nil
+        sessionRequest = nil
+        pendingLanguagePackRequest = nil
+        languagePackPrompt = nil
+        isTranslating = false
+        statusMessage = "请重新框选需要翻译的文字"
+        statusKind = .ready
+    }
+
+    func prepareForClose() {
+        cancelTranslationTaskStartWatchdog()
+        translationTaskAutomaticRetryCount = 0
+        startedTranslationTaskRequestID = nil
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
+        copyConfirmation = nil
+        sessionRequest = nil
+        pendingLanguagePackRequest = nil
+        languagePackPrompt = nil
+        isTranslating = false
+        sourceText = ""
+        translatedText = ""
+        recognizedLanguageCode = nil
+        statusMessage = nil
+        statusKind = .ready
+        logTranslationLifecycle("workspace-closed")
     }
 
     func beginTranslation() {
@@ -395,8 +583,16 @@ final class TranslationWorkspaceModel: ObservableObject {
             statusKind = .error
             return
         }
-        if sourceChoice == .automatic, recognizedLanguageCode == nil {
+        if sourceChoice == .automatic {
             recognizedLanguageCode = sourceLanguageCode
+            if sourceLanguageCode == targetChoice.languageCode {
+                let normalized = normalizedLanguageCode(sourceLanguageCode)
+                if normalized == "zh" || normalized == "zh-hans" || normalized == "zh-hant" {
+                    targetChoice = .english
+                } else {
+                    targetChoice = .chinese
+                }
+            }
         }
         guard sourceLanguageCode != targetChoice.languageCode else {
             statusMessage = "原文和目标语言相同"
@@ -413,26 +609,32 @@ final class TranslationWorkspaceModel: ObservableObject {
             allowsLanguagePackDownload: false
         )
         translatedText = ""
-        if languagePairsRequiringDownload.contains(TranslationLanguagePair(request)) {
-            showLanguagePackPrompt(
-                for: request,
-                title: "系统语言包未安装",
-                message: "当前语言组合需要先下载离线语言包；点击按钮后由 macOS 管理下载。"
-            )
-            return
-        }
-
-        statusMessage = "正在检查系统语言包…"
+        translationTaskAutomaticRetryCount = 0
+        startedTranslationTaskRequestID = nil
+        let isKnownInstalled = hasKnownInstalledLanguagePack(for: request)
+        statusMessage = isKnownInstalled
+            ? "正在使用已安装的系统语言包翻译…"
+            : "正在检查系统语言包…"
         statusKind = .loading
         isTranslating = true
         languagePackPrompt = nil
         pendingLanguagePackRequest = nil
         sessionRequest = request
+        armTranslationTaskStartWatchdog(for: request)
+        logTranslationLifecycle(
+            "request-created",
+            request: request,
+            detail: isKnownInstalled ? "installed-cache-hit" : "availability-check-required"
+        )
     }
 
     func finishTranslation(_ text: String) {
+        cancelTranslationTaskStartWatchdog()
+        translationTaskAutomaticRetryCount = 0
+        startedTranslationTaskRequestID = nil
         if let sessionRequest {
-            languagePairsRequiringDownload.remove(TranslationLanguagePair(sessionRequest))
+            markLanguagePackInstalled(for: sessionRequest)
+            logTranslationLifecycle("translation-finished", request: sessionRequest)
         }
         translatedText = text
         statusMessage = "已使用 macOS 系统离线翻译"
@@ -444,6 +646,10 @@ final class TranslationWorkspaceModel: ObservableObject {
     }
 
     func failTranslation(message: String) {
+        cancelTranslationTaskStartWatchdog()
+        translationTaskAutomaticRetryCount = 0
+        startedTranslationTaskRequestID = nil
+        logTranslationLifecycle("translation-failed", request: sessionRequest, detail: message)
         statusMessage = message
         statusKind = .error
         isTranslating = false
@@ -467,15 +673,20 @@ final class TranslationWorkspaceModel: ObservableObject {
         message: String,
         actionTitle: String = "下载语言包"
     ) {
-        languagePairsRequiringDownload.insert(TranslationLanguagePair(request))
-        // 只保留不允许下载的原始请求。用户点击按钮后会重新创建一个新的
-        // TranslationSession.Configuration，让系统有机会弹出并完成语言包下载。
+        let pair = TranslationLanguagePair(request)
+        installedLanguagePairs.remove(pair)
+        // 保留当前 translationTask 的请求。系统要求对仍在 SwiftUI 生命周期内的
+        // TranslationSession.Configuration 调用 invalidate()，才会再次运行 action
+        // 并显示语言包下载授权 sheet；这里过早清空 sessionRequest 会销毁该会话。
         pendingLanguagePackRequest = request
-        sessionRequest = nil
+        if sessionRequest?.id != request.id {
+            sessionRequest = nil
+        }
         isTranslating = false
         statusMessage = message
         statusKind = .languagePack
         languagePackPrompt = .init(title: title, message: message, actionTitle: actionTitle)
+        logTranslationLifecycle("language-pack-prompt", request: request, detail: actionTitle)
     }
 
     func showLanguagePackPromptFixture() {
@@ -516,16 +727,25 @@ final class TranslationWorkspaceModel: ObservableObject {
         isTranslating = true
         statusMessage = "正在等待 macOS 确认或下载语言包…"
         statusKind = .loading
-        sessionRequest = .init(
+        let downloadRequest = TranslationSessionRequest(
             id: UUID(),
             text: request.text,
             sourceLanguageCode: request.sourceLanguageCode,
             targetLanguageCode: request.targetLanguageCode,
             allowsLanguagePackDownload: true
         )
+        translationTaskAutomaticRetryCount = 0
+        startedTranslationTaskRequestID = nil
+        sessionRequest = downloadRequest
+        armTranslationTaskStartWatchdog(for: downloadRequest)
+        logTranslationLifecycle("language-pack-confirmed", request: downloadRequest)
     }
 
     func cancelLanguagePackDownload() {
+        cancelTranslationTaskStartWatchdog()
+        translationTaskAutomaticRetryCount = 0
+        startedTranslationTaskRequestID = nil
+        logTranslationLifecycle("language-pack-cancelled", request: sessionRequest)
         languagePackPrompt = nil
         isTranslating = false
         sessionRequest = nil
@@ -538,10 +758,100 @@ final class TranslationWorkspaceModel: ObservableObject {
         sessionRequest?.id == request.id
     }
 
+    /// 同一请求只允许一个 `translationTask` action 继续。SwiftUI 可能因配置
+    /// 刷新重复投递 action；后续调用直接返回，绝不并发触发系统下载会话。
+    func beginTranslationTask(for request: TranslationSessionRequest) -> Bool {
+        guard isCurrentTranslationRequest(request) else { return false }
+        guard startedTranslationTaskRequestID != request.id else {
+            logTranslationLifecycle("translation-task-duplicate-suppressed", request: request)
+            return false
+        }
+        startedTranslationTaskRequestID = request.id
+        cancelTranslationTaskStartWatchdog()
+        logTranslationLifecycle("translation-task-started", request: request)
+        return true
+    }
+
+    func hasKnownInstalledLanguagePack(for request: TranslationSessionRequest) -> Bool {
+        installedLanguagePairs.contains(TranslationLanguagePair(request))
+    }
+
+    func markLanguagePackInstalled(for request: TranslationSessionRequest) {
+        let pair = TranslationLanguagePair(request)
+        installedLanguagePairs.insert(pair)
+    }
+
+    func invalidateKnownInstalledLanguagePack(for request: TranslationSessionRequest) {
+        installedLanguagePairs.remove(TranslationLanguagePair(request))
+    }
+
     func markPreparingInstalledLanguagePack() {
         isTranslating = true
         statusMessage = "正在使用已安装的系统语言包翻译…"
         statusKind = .loading
+    }
+
+    private func armTranslationTaskStartWatchdog(for request: TranslationSessionRequest) {
+        cancelTranslationTaskStartWatchdog()
+        translationTaskStartWatchdog = Task { @MainActor [weak self] in
+            // 成功路径在本机日志中通常十几毫秒内就会进入 action；给系统首次
+            // 唤醒留出余量后，先自动重投一次，而不是让用户面对一次无意义的失败。
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled,
+                  let self,
+                  self.isCurrentTranslationRequest(request) else {
+                return
+            }
+            if self.resubmitUnstartedTranslationTask(for: request) {
+                return
+            }
+            self.failTranslation(
+                message: "系统翻译会话未能启动，请点击重新翻译。"
+            )
+        }
+    }
+
+    /// 让 SwiftUI 完整经历一次 `nil → 新配置` 的生命周期。仅调用于 action 根本
+    /// 没有进入时，因此不会重复执行实际翻译或语言包下载。
+    private func resubmitUnstartedTranslationTask(
+        for request: TranslationSessionRequest
+    ) -> Bool {
+        guard isCurrentTranslationRequest(request),
+              translationTaskAutomaticRetryCount == 0 else {
+            return false
+        }
+
+        translationTaskAutomaticRetryCount = 1
+        startedTranslationTaskRequestID = nil
+        let retryRequest = TranslationSessionRequest(
+            id: UUID(),
+            text: request.text,
+            sourceLanguageCode: request.sourceLanguageCode,
+            targetLanguageCode: request.targetLanguageCode,
+            allowsLanguagePackDownload: request.allowsLanguagePackDownload
+        )
+        sessionRequest = nil
+        statusMessage = "正在启动系统翻译会话…"
+        statusKind = .loading
+        logTranslationLifecycle("translation-task-auto-resubmit", request: retryRequest)
+
+        Task { @MainActor [weak self] in
+            // 分离两个状态提交，确保 `translationTask` 不会把它们合并成一次无变化。
+            await Task.yield()
+            guard let self,
+                  self.sessionRequest == nil,
+                  self.isTranslating else {
+                return
+            }
+            self.sessionRequest = retryRequest
+            self.armTranslationTaskStartWatchdog(for: retryRequest)
+        }
+        return true
+    }
+
+    private func cancelTranslationTaskStartWatchdog() {
+        translationTaskStartWatchdog?.cancel()
+        translationTaskStartWatchdog = nil
     }
 
     func copyTranslation() {
@@ -550,6 +860,14 @@ final class TranslationWorkspaceModel: ObservableObject {
 
     func copySource() {
         copy(sourceText, successMessage: "原文已复制")
+    }
+
+    private func retranslateAfterLanguageSelectionChanged() {
+        guard hasSourceText else { return }
+        translatedText = ""
+        if canBeginTranslation {
+            beginTranslation()
+        }
     }
 
     func swapLanguages() {
@@ -562,12 +880,16 @@ final class TranslationWorkspaceModel: ObservableObject {
             return
         }
 
+        suppressAutomaticLanguageRetranslation = true
         sourceChoice = swappedSource
         targetChoice = swappedTarget
+        suppressAutomaticLanguageRetranslation = false
         if !translatedText.isEmpty {
             let previousSource = sourceText
             sourceText = translatedText
             translatedText = previousSource
+        } else if hasSourceText, canBeginTranslation {
+            beginTranslation()
         }
         statusMessage = "已交换原文与目标语言"
         statusKind = .ready
@@ -609,6 +931,10 @@ final class TranslationWorkspaceModel: ObservableObject {
         case "zh", "zh-hans", "zh-hant": .chinese
         case "en": .english
         case "ja": .japanese
+        case "ko": .korean
+        case "fr": .french
+        case "de": .german
+        case "es": .spanish
         default: nil
         }
     }
@@ -657,25 +983,52 @@ final class TranslationWorkspaceModel: ObservableObject {
         }
     }
 
-    /// Apple Translation 对短文本的自动识别并不总能获得源语言，且没有源
-    /// 语言时 `prepareTranslation()` 不会弹出语言包确认。先用本机
-    /// NaturalLanguage 识别，确保“下载语言包”始终能走系统确认流程。
+    /// 结合字符集特征与 Apple NaturalLanguage，确保无论长短文本、单词还是
+    /// 截屏识别出的短句都能准确判定源语言，并据此决定默认目标语言。
     private func detectSourceLanguageCode(in text: String) -> String? {
-        guard let language = NLLanguageRecognizer.dominantLanguage(for: text) else {
-            return nil
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        var hasCJK = false
+        var hasKana = false
+        var hasHangul = false
+        var hasLatin = false
+
+        for scalar in trimmed.unicodeScalars {
+            let value = scalar.value
+            if (0x4E00...0x9FFF).contains(value) || (0x3400...0x4DBF).contains(value) {
+                hasCJK = true
+            } else if (0x3040...0x309F).contains(value) || (0x30A0...0x30FF).contains(value) {
+                hasKana = true
+            } else if (0xAC00...0xD7AF).contains(value) || (0x1100...0x11FF).contains(value) {
+                hasHangul = true
+            } else if (0x0041...0x005A).contains(value) || (0x0061...0x007A).contains(value) {
+                hasLatin = true
+            }
         }
 
-        return switch normalizedLanguageCode(language.rawValue) {
-        case "zh", "zh-hans", "zh-hans-cn": "zh-Hans"
-        case "zh-hant", "zh-hant-tw": "zh-Hant"
-        case "en", "en-us", "en-gb": "en"
-        case "ja", "ja-jp": "ja"
-        case "ko", "ko-kr": "ko"
-        case "fr", "fr-fr": "fr"
-        case "de", "de-de": "de"
-        case "es", "es-es": "es"
-        default: nil
+        if hasKana { return "ja" }
+        if hasHangul { return "ko" }
+
+        if let language = NLLanguageRecognizer.dominantLanguage(for: trimmed) {
+            let detected = switch normalizedLanguageCode(language.rawValue) {
+            case "zh", "zh-hans", "zh-hans-cn": "zh-Hans"
+            case "zh-hant", "zh-hant-tw": "zh-Hant"
+            case "en", "en-us", "en-gb": "en"
+            case "ja", "ja-jp": "ja"
+            case "ko", "ko-kr": "ko"
+            case "fr", "fr-fr": "fr"
+            case "de", "de-de": "de"
+            case "es", "es-es": "es"
+            default: String?.none
+            }
+            if let detected { return detected }
         }
+
+        if hasCJK { return "zh-Hans" }
+        if hasLatin { return "en" }
+
+        return nil
     }
 }
 
@@ -688,7 +1041,6 @@ private struct TranslationWorkspaceView: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @State private var isPinned = false
     @State private var sourceNaturalTextHeight = TranslationWorkspaceMetrics.sourceTextMinimumHeight
     @State private var targetNaturalTextHeight = TranslationWorkspaceMetrics.targetTextMinimumHeight
 
@@ -697,7 +1049,7 @@ private struct TranslationWorkspaceView: View {
     }
 
     private var secondaryControlOpacity: Double {
-        theme.id == .graphite ? 0.75 : 1
+        1
     }
 
     private var sourceTextHeight: CGFloat {
@@ -750,10 +1102,12 @@ private struct TranslationWorkspaceView: View {
                     .zIndex(20)
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous)
+                    .stroke(theme.panel.edgeBorder.color, lineWidth: 0.5)
+            }
             .ignoresSafeArea(.container, edges: .top)
-            // 外轮廓由带 fullSizeContentView 的原生窗口统一裁切。这里不能再给
-            // SwiftUI 内容增加内层圆角，否则背景会从红黄绿按钮下方才开始，
-            // 视觉上像标题栏被排除在窗口边框之外。
             .preferredColorScheme(theme.preferredColorScheme)
             .tint(theme.interactiveAccent.color)
             .animation(
@@ -808,17 +1162,17 @@ private struct TranslationWorkspaceView: View {
             .accessibilityIdentifier("translation.translate")
 
             TextWorkspaceToolbarButton(
-                systemName: isPinned ? "pin.fill" : "pin",
-                tooltip: isPinned ? "取消置顶" : "置顶窗口",
-                accessibilityLabel: isPinned ? "取消置顶" : "置顶截图翻译",
+                systemName: model.isPinned ? "pin.fill" : "pin",
+                tooltip: model.isPinned ? "取消置顶" : "置顶窗口",
+                accessibilityLabel: model.isPinned ? "取消置顶" : "置顶截图翻译",
                 theme: theme,
-                isSelected: isPinned,
+                isSelected: model.isPinned,
                 size: 28,
                 action: togglePinned
             )
             .accessibilityIdentifier("translation.pin")
-            .accessibilityValue(isPinned ? "已置顶" : "未置顶")
-            .opacity(isPinned ? 1 : secondaryControlOpacity)
+            .accessibilityValue(model.isPinned ? "已置顶" : "未置顶")
+            .opacity(model.isPinned ? 1 : secondaryControlOpacity)
         }
         .padding(.horizontal, 16)
         .frame(height: 32)
@@ -965,17 +1319,17 @@ private struct TranslationWorkspaceView: View {
                 .frame(width: 18, height: 18)
                 .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(prompt.title)
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.text.primary.color)
                     .lineLimit(1)
                     .accessibilityIdentifier("translation.language-pack-title")
                 Text(prompt.message)
-                    .font(.system(size: 8.5, weight: .regular))
+                    .font(.system(size: 10.5, weight: .regular))
                     .foregroundStyle(theme.text.secondary.color)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.82)
+                    .minimumScaleFactor(0.85)
                     .accessibilityLabel(prompt.message)
                     .accessibilityIdentifier("translation.language-pack-message")
             }
@@ -985,9 +1339,9 @@ private struct TranslationWorkspaceView: View {
 
             Button(action: model.confirmLanguagePackDownload) {
                 Label(prompt.actionTitle, systemImage: "arrow.down")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Color.white)
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 8)
                     .frame(height: 20)
                     .background(theme.interactiveAccent.color, in: Capsule())
                     .contentShape(Capsule())
@@ -1015,7 +1369,7 @@ private struct TranslationWorkspaceView: View {
         .frame(height: TranslationWorkspaceMetrics.languagePackPromptHeight)
         .background(
             theme.interactiveAccent.color.opacity(reduceTransparency ? 0.18 : 0.11),
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("translation.language-pack-prompt")
@@ -1108,8 +1462,8 @@ private struct TranslationWorkspaceView: View {
     }
 
     private func togglePinned() {
-        isPinned.toggle()
-        onPinChange(isPinned)
+        model.isPinned.toggle()
+        onPinChange(model.isPinned)
     }
 }
 
@@ -1275,12 +1629,16 @@ private struct TranslationTextView: NSViewRepresentable {
         }
 
         @objc private func viewBoundsDidChange() {
+            guard let size = scrollView?.contentView.bounds.size,
+                  size != lastViewportSize else { return }
             scheduleLayoutUpdate()
         }
 
         @objc private func viewFrameDidChange() {
             scheduleLayoutUpdate()
         }
+
+        private var lastViewportSize: NSSize = .zero
 
         private func updateDocumentLayout() {
             guard let scrollView, let textView, let textContainer = textView.textContainer,
@@ -1292,6 +1650,7 @@ private struct TranslationTextView: NSViewRepresentable {
                 scheduleLayoutUpdate()
                 return
             }
+            lastViewportSize = viewportSize
 
             textView.textContainer?.containerSize = NSSize(
                 width: viewportSize.width,
@@ -1358,21 +1717,17 @@ where Choice: Hashable & CaseIterable & RawRepresentable, Choice.RawValue == Str
                     .lineLimit(1)
 
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(theme.text.primary.color)
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(theme.text.secondary.color)
                     .rotationEffect(.degrees(isPresented ? 180 : 0))
                     .accessibilityHidden(true)
             }
             .frame(maxWidth: .infinity, minHeight: 40, maxHeight: 40)
-            .background(
-                pickerBackground,
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
+            .background(pickerBackground, in: Capsule())
             .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(pickerBorder, lineWidth: 1)
+                Capsule().stroke(pickerBorder, lineWidth: 1)
             }
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Capsule())
         }
         .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: reduceMotion))
         .onHover { isHovering = $0 }
@@ -1416,16 +1771,13 @@ where Choice: Hashable & CaseIterable & RawRepresentable, Choice.RawValue == Str
         if isHovering {
             return theme.panel.highlight.color.opacity(0.14)
         }
-        // 参考语言栏默认没有可见描边，只依赖灰阶差建立层级。
-        return theme.id == .graphite
-            ? .clear
-            : theme.panel.highlight.color.opacity(0.16)
+        return theme.panel.highlight.color.opacity(0.16)
     }
 
     private var languageOptions: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(theme.text.weak.color)
                 .padding(.horizontal, 8)
                 .padding(.bottom, 2)
@@ -1445,10 +1797,10 @@ where Choice: Hashable & CaseIterable & RawRepresentable, Choice.RawValue == Str
         .frame(width: 190)
         .background(
             theme.tooltip.fill.color.opacity(reduceTransparency ? 1 : 0.98),
-            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
         )
         .overlay {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(theme.panel.highlight.color.opacity(0.2), lineWidth: 1)
         }
         .shadow(color: theme.tooltip.shadow.color, radius: 12, y: 6)
@@ -1475,7 +1827,7 @@ private struct TranslationLanguageOption: View {
                 Spacer(minLength: 12)
 
                 Image(systemName: "checkmark")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.system(size: 10.5, weight: .bold))
                     .foregroundStyle(theme.interactiveAccent.color)
                     .opacity(isSelected ? 1 : 0)
                     .accessibilityHidden(true)
@@ -1484,9 +1836,9 @@ private struct TranslationLanguageOption: View {
             .frame(height: 30)
             .background(
                 optionBackground,
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: reduceMotion))
         .onHover { isHovering = $0 }
@@ -1516,6 +1868,10 @@ private struct TranslationTaskHost<Content: View>: View {
     var body: some View {
         if #available(macOS 15, *) {
             AvailableTranslationTaskHost(model: model, content: content)
+                // 翻译窗口在应用启动时已挂载，首个请求往往发生在它的首次
+                // `onAppear` 之后。按请求重建仅承载 translationTask 的宿主，避免
+                // 系统把首次非 nil 配置视为旧配置而不投递 action。
+                .id(model.sessionRequest?.id)
         } else {
             content()
         }
@@ -1535,67 +1891,119 @@ private struct AvailableTranslationTaskHost<Content: View>: View {
                 await translate(request, using: session)
             }
             .onAppear(perform: refreshConfiguration)
-            .onChange(of: model.sessionRequest) { _, _ in
-                refreshConfiguration()
-            }
 
     }
 
     private func translate(_ request: TranslationSessionRequest, using session: TranslationSession) async {
         do {
-            let availability = try await availability(for: request)
             // 配置变化或用户点击“暂不下载”后，旧的 translationTask 可能还会
             // 收到一次回调；旧任务不得覆盖当前界面状态。
             guard model.isCurrentTranslationRequest(request) else { return }
-            switch availability {
-            case .installed:
+            guard model.beginTranslationTask(for: request) else { return }
+
+            // 已成功翻译过的语言对不再每次调用 `LanguageAvailability`。官方的
+            // `TranslationSession.translate` 可以直接翻译已安装语言；如果用户或系统
+            // 后续删除语言包，下面的错误恢复会清除缓存并重新显示下载入口。
+            var requiresPreparation = false
+            if model.hasKnownInstalledLanguagePack(for: request) {
+                logTranslationLifecycle("availability-cache-hit", request: request)
                 model.markPreparingInstalledLanguagePack()
-            case .supported:
-                guard request.allowsLanguagePackDownload else {
-                    model.requestLanguagePackDownload()
+            } else {
+                // LanguageAvailability 同样会与 translationd 通信。它卡住时此前
+                // 面板会永远显示“正在检查系统语言包”，因此单独设置较短的恢复界限。
+                let availabilityWatchdog = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(8))
+                    guard !Task.isCancelled,
+                          model.isCurrentTranslationRequest(request) else {
+                        return
+                    }
+                    model.failTranslation(
+                        message: "检查系统语言包超时，请点击重新翻译；若反复发生，请检查系统代理后重启一念。"
+                    )
+                }
+                defer { availabilityWatchdog.cancel() }
+
+                logTranslationLifecycle("availability-check-started", request: request)
+                let availability = try await availability(for: request)
+                guard model.isCurrentTranslationRequest(request) else { return }
+                logTranslationLifecycle(
+                    "availability-check-finished",
+                    request: request,
+                    detail: String(describing: availability)
+                )
+                switch availability {
+                case .installed:
+                    model.markLanguagePackInstalled(for: request)
+                    model.markPreparingInstalledLanguagePack()
+                case .supported:
+                    guard request.allowsLanguagePackDownload else {
+                        model.requestLanguagePackDownload()
+                        return
+                    }
+                    requiresPreparation = true
+                case .unsupported:
+                    model.invalidateKnownInstalledLanguagePack(for: request)
+                    model.failTranslation(message: await unsupportedMessage(for: request))
+                    return
+                @unknown default:
+                    model.failTranslation(message: "无法确认当前语言包状态，请稍后重试")
                     return
                 }
-            case .unsupported:
-                model.failTranslation(message: await unsupportedMessage(for: request))
-                return
-            @unknown default:
-                model.failTranslation(message: "无法确认当前语言包状态，请稍后重试")
-                return
             }
 
             guard !request.allowsLanguagePackDownload || hasApplicationIdentifierEntitlement else {
                 model.failTranslation(
-                    message: "当前调试构建缺少系统翻译所需的应用身份签名。请先在 Xcode 登录开发者账号，再重新构建。"
+                    message: "当前免费内测版没有 Apple 签发的应用身份，无法代为下载新的系统语言包；已安装的语言包仍可正常翻译。下载新语言包需要使用开发签名或正式签名版本。"
                 )
                 return
             }
 
-            // `prepareTranslation()` 会一直等待系统确认或语言包下载。在代理、
-            // MobileAsset 或网络异常时，系统调用可能长期不返回。用独立看门狗
-            // 恢复成“重新检查”，避免整个翻译面板无限显示加载状态。
-            let preparationWatchdog = Task { @MainActor in
-                try? await Task.sleep(for: .seconds(20))
+            if requiresPreparation {
+                // `prepareTranslation()` 会一直等待系统确认或语言包下载。在代理、
+                // MobileAsset 或网络异常时，系统调用可能长期不返回。用独立看门狗
+                // 恢复成“重新检查”，避免整个翻译面板无限显示加载状态。
+                let preparationWatchdog = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(20))
+                    guard !Task.isCancelled,
+                          model.isCurrentTranslationRequest(request) else {
+                        return
+                    }
+                    model.showLanguagePackDownloading(for: request)
+                }
+                defer { preparationWatchdog.cancel() }
+
+                logTranslationLifecycle("language-pack-prepare-started", request: request)
+                try await session.prepareTranslation()
+                guard model.isCurrentTranslationRequest(request) else { return }
+                logTranslationLifecycle("language-pack-prepare-finished", request: request)
+                // macOS 15 没有公开会话就绪状态；`prepareTranslation()` 在系统
+                // 转入后台下载时会提前返回。只在用户刚确认下载的这个阶段短暂
+                // 轮询状态，等安装完成后立即缓存并继续翻译，不让用户第二次点击。
+                guard await waitForLanguagePackInstallation(for: request) else {
+                    model.showLanguagePackDownloading(for: request)
+                    return
+                }
+                model.markLanguagePackInstalled(for: request)
+                model.markPreparingInstalledLanguagePack()
+            }
+
+            // 即使语言资源已安装，系统 translationd 在资产切换、代理或服务
+            // 异常时仍可能不返回成功或错误。不能让功能区无限显示“正在翻译”。
+            // 到时清空当前 translationTask 配置、使缓存失效，并交还给工具栏的“重新翻译”。
+            let translationWatchdog = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(15))
                 guard !Task.isCancelled,
                       model.isCurrentTranslationRequest(request) else {
                     return
                 }
-                model.showLanguagePackDownloading(for: request)
+                model.invalidateKnownInstalledLanguagePack(for: request)
+                model.failTranslation(
+                    message: "系统翻译服务响应超时，请点击重新翻译；若持续发生，请检查系统代理后重启一念。"
+                )
             }
-            defer { preparationWatchdog.cancel() }
+            defer { translationWatchdog.cancel() }
 
-            // 已明确原文语言时先准备语言对；自动检测时直接翻译，
-            // 由系统根据原文完成识别并在用户确认后下载所需语言包。
-            try await session.prepareTranslation()
-            guard model.isCurrentTranslationRequest(request) else { return }
-            // macOS 15 的 TranslationSession 没有公开下载进度或 `isReady`。
-            // 重新查询 LanguageAvailability：若系统已将下载转入后台，则停止
-            // 当前翻译请求并恢复“重新检查”入口，绝不能无限等待 translate。
-            let postPreparationAvailability = try await self.availability(for: request)
-            guard postPreparationAvailability == .installed else {
-                guard model.isCurrentTranslationRequest(request) else { return }
-                model.showLanguagePackDownloading(for: request)
-                return
-            }
+            logTranslationLifecycle("translation-request-started", request: request)
             let response = try await session.translate(request.text)
             guard model.isCurrentTranslationRequest(request) else { return }
             model.finishTranslation(response.targetText)
@@ -1603,6 +2011,7 @@ private struct AvailableTranslationTaskHost<Content: View>: View {
             // 取消通常来自语言包提示切换、窗口关闭或用户重新发起翻译；
             // 这些情况已经由模型更新状态，不再闪回成错误文案。
             guard model.isCurrentTranslationRequest(request) else { return }
+            logTranslationLifecycle("translation-cancelled", request: request)
             model.failTranslation(message: "翻译已取消")
         } catch TranslationError.unsupportedSourceLanguage {
             failIfCurrent(request, message: "macOS 不支持当前原文语言，请重新识别或手动选择原文语言")
@@ -1634,13 +2043,10 @@ private struct AvailableTranslationTaskHost<Content: View>: View {
             }
 
             let nsError = error as NSError
-            NSLog(
-                "[Translation] request failed domain=%@ code=%ld source=%@ target=%@ description=%@",
-                nsError.domain,
-                nsError.code,
-                request.sourceLanguageCode ?? "auto",
-                request.targetLanguageCode,
-                nsError.localizedDescription
+            logTranslationLifecycle(
+                "translation-request-error",
+                request: request,
+                detail: "\(nsError.domain)(\(nsError.code)): \(nsError.localizedDescription)"
             )
             model.failTranslation(message: "系统翻译服务暂时不可用，请稍后重试")
         }
@@ -1660,9 +2066,19 @@ private struct AvailableTranslationTaskHost<Content: View>: View {
     private func showLanguagePackPromptIfNeeded(
         for request: TranslationSessionRequest
     ) async -> Bool {
-        guard model.isCurrentTranslationRequest(request),
-              let currentAvailability = try? await availability(for: request),
-              currentAvailability == .supported else {
+        guard model.isCurrentTranslationRequest(request) else {
+            return false
+        }
+        // 缓存只是一条性能提示而非系统真相。翻译调用失败时先使其失效，
+        // 再按系统当前结果决定是恢复缓存还是展示下载入口。
+        model.invalidateKnownInstalledLanguagePack(for: request)
+        guard let currentAvailability = try? await availability(for: request) else {
+            return false
+        }
+        guard currentAvailability == .supported else {
+            if currentAvailability == .installed {
+                model.markLanguagePackInstalled(for: request)
+            }
             return false
         }
 
@@ -1679,6 +2095,32 @@ private struct AvailableTranslationTaskHost<Content: View>: View {
             actionTitle: request.allowsLanguagePackDownload ? "重新检查" : "下载语言包"
         )
         return true
+    }
+
+    /// `prepareTranslation()` 可能在下载仍进行时返回。这里仅用于“用户刚点击
+    /// 下载语言包”的一次流程；后续已安装语言对命中缓存，不会进入此轮询。
+    private func waitForLanguagePackInstallation(
+        for request: TranslationSessionRequest
+    ) async -> Bool {
+        for attempt in 0..<20 {
+            guard model.isCurrentTranslationRequest(request) else { return false }
+            if let currentAvailability = try? await availability(for: request) {
+                switch currentAvailability {
+                case .installed:
+                    return true
+                case .unsupported:
+                    return false
+                case .supported:
+                    break
+                @unknown default:
+                    return false
+                }
+            }
+
+            guard attempt < 19 else { break }
+            try? await Task.sleep(for: .seconds(1))
+        }
+        return false
     }
 
     private func unsupportedMessage(for request: TranslationSessionRequest) async -> String {
@@ -1751,6 +2193,8 @@ private struct AvailableTranslationTaskHost<Content: View>: View {
         if var current = configuration,
            current.source == source,
            current.target == target {
+            // Apple Translation 的推荐重试方式：保持配置与 translationTask 绑定，
+            // 通过 invalidate() 增加配置版本来重新触发 action，而不是先销毁会话。
             current.invalidate()
             configuration = current
         } else {

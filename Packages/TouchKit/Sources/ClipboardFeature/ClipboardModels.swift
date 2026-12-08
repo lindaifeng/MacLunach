@@ -31,13 +31,52 @@ public struct ClipboardHistoryItem: Equatable, Sendable {
     }
 }
 
+public struct ClipboardHistorySummary: Equatable, Sendable {
+    public let entry: ClipboardEntry
+    /// 文字仅保留前 240 个字符；图片不读取内容，预览为 nil。
+    public let textPreview: String?
+
+    public init(entry: ClipboardEntry, textPreview: String?) {
+        self.entry = entry
+        self.textPreview = textPreview
+    }
+}
+
+public struct ClipboardHistoryPage: Equatable, Sendable {
+    public let items: [ClipboardHistorySummary]
+    /// 下次读取的元数据偏移，包含本页扫描过的不匹配项和不可读项。
+    public let nextOffset: Int?
+    public let skippedUnreadableCount: Int
+    public let isKeyMissingWithRetainedHistory: Bool
+
+    public init(
+        items: [ClipboardHistorySummary],
+        nextOffset: Int?,
+        skippedUnreadableCount: Int,
+        isKeyMissingWithRetainedHistory: Bool = false
+    ) {
+        self.items = items
+        self.nextOffset = nextOffset
+        self.skippedUnreadableCount = skippedUnreadableCount
+        self.isKeyMissingWithRetainedHistory = isKeyMissingWithRetainedHistory
+    }
+}
+
 public struct ClipboardReadableHistory: Equatable, Sendable {
     public let entries: [ClipboardHistoryItem]
-    public let discardedUnreadableCount: Int
+    /// 当前密钥读不出、因而已隔离保留的记录条数；这些记录不会被自动删除。
+    public let skippedUnreadableCount: Int
+    /// 密钥缺失但库中仍有历史：记录已隔离保留、不会被自动删除，等待用户恢复密钥。
+    public let isKeyMissingWithRetainedHistory: Bool
 
-    public init(entries: [ClipboardHistoryItem], discardedUnreadableCount: Int) {
+    public init(
+        entries: [ClipboardHistoryItem],
+        skippedUnreadableCount: Int,
+        isKeyMissingWithRetainedHistory: Bool = false
+    ) {
         self.entries = entries
-        self.discardedUnreadableCount = discardedUnreadableCount
+        self.skippedUnreadableCount = skippedUnreadableCount
+        self.isKeyMissingWithRetainedHistory = isKeyMissingWithRetainedHistory
     }
 }
 
@@ -49,7 +88,14 @@ public enum ClipboardRepositoryError: Error, Equatable, Sendable {
 
 public protocol ClipboardKeyProviding: Sendable {
     func loadOrCreateKey() throws -> SymmetricKey
+    /// 只读取已有密钥；密钥不存在时返回 `nil`，绝不新建。
+    func existingKey() throws -> SymmetricKey?
     func deleteKey() throws
+}
+
+public extension ClipboardKeyProviding {
+    /// 默认沿用 `loadOrCreateKey()`，用于始终持有固定密钥的实现。
+    func existingKey() throws -> SymmetricKey? { try loadOrCreateKey() }
 }
 
 public struct ClipboardCrypto: Sendable {

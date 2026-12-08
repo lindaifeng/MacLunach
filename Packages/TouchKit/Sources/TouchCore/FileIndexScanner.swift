@@ -16,50 +16,83 @@ public enum FileIndexScanner {
         includeRoot: Bool = false,
         exclusionRules: [String]? = nil,
         batchSize: Int = 500
-    ) -> AsyncThrowingStream<[FileIndexRecord], Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task.detached(priority: .utility) {
-                let keys: Set<URLResourceKey> = [
-                    .isDirectoryKey,
-                    .contentTypeKey,
-                    .fileSizeKey,
-                    .creationDateKey,
-                    .contentModificationDateKey
-                ]
-                let enumerator = FileManager.default.enumerator(
-                    at: root,
-                    includingPropertiesForKeys: Array(keys),
-                    options: [.skipsPackageDescendants]
-                )
-                var batch: [FileIndexRecord] = []
-                let recordRoot = (indexRoot ?? root).standardizedFileURL
-                let effectiveExclusionRules = exclusionRules ?? ["废纸篓", "Library/Caches"]
+    ) -> Batches {
+        Batches(cursor: Cursor(root: root, indexRoot: indexRoot ?? root, includeRoot: includeRoot,
+                               rules: exclusionRules ?? ["废纸篓", "Library/Caches", "node_modules", ".git", ".build", "DerivedData"],
+                               batchSize: max(1, batchSize)))
+    }
 
-                if includeRoot,
-                   let record = makeRecord(for: root.standardizedFileURL, root: recordRoot, keys: keys) {
-                    batch.append(record)
-                }
+    /// 消费者请求 next 才枚举下一批；不会在 SQLite 写入期间积压后续记录。
+    public struct Batches: AsyncSequence, Sendable {
+        public typealias Element = [FileIndexRecord]
+        fileprivate let cursor: Cursor
+        public func makeAsyncIterator() -> AsyncIterator { AsyncIterator(cursor: cursor) }
+        public struct AsyncIterator: AsyncIteratorProtocol {
+            fileprivate let cursor: Cursor
+            public mutating func next() async throws -> [FileIndexRecord]? { try await cursor.next() }
+        }
+    }
 
-                while let url = enumerator?.nextObject() as? URL {
-                    if isExcluded(url, root: root, rules: effectiveExclusionRules) {
-                        if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-                            enumerator?.skipDescendants()
-                        }
-                        continue
-                    }
-                    // One unreadable or concurrently removed item must not abort an
-                    // otherwise healthy root scan.
-                    guard let record = makeRecord(for: url, root: recordRoot, keys: keys) else { continue }
-                    batch.append(record)
-                    if batch.count == max(1, batchSize) {
-                        continuation.yield(batch)
-                        batch.removeAll(keepingCapacity: true)
-                    }
+    fileprivate final class EnumerationFailure { var error: (any Error)? }
+
+    fileprivate actor Cursor {
+        let root: URL
+        let indexRoot: URL
+        let rules: [String]
+        let batchSize: Int
+        var includeRoot: Bool
+        var enumerator: FileManager.DirectoryEnumerator?
+        var initialized = false
+        var finished = false
+        let failure = EnumerationFailure()
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentTypeKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey]
+
+        init(root: URL, indexRoot: URL, includeRoot: Bool, rules: [String], batchSize: Int) {
+            self.root = root
+            self.indexRoot = indexRoot.standardizedFileURL
+            self.includeRoot = includeRoot
+            self.rules = rules
+            self.batchSize = batchSize
+        }
+
+        func next() throws -> [FileIndexRecord]? {
+            try Task.checkCancellation()
+            guard !finished else { return nil }
+            if !initialized {
+                guard try root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+                    throw CocoaError(.fileReadUnknown)
                 }
-                if !batch.isEmpty { continuation.yield(batch) }
-                continuation.finish()
+                let failure = failure
+                enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
+                    options: [.skipsPackageDescendants], errorHandler: { _, error in
+                        failure.error = error
+                        return false
+                    })
+                guard enumerator != nil else { throw CocoaError(.fileReadNoPermission) }
+                initialized = true
             }
-            continuation.onTermination = { _ in task.cancel() }
+            var batch: [FileIndexRecord] = []
+            if includeRoot {
+                includeRoot = false
+                if let record = makeRecord(for: root.standardizedFileURL, root: indexRoot, keys: keys) { batch.append(record) }
+            }
+            while batch.count < batchSize {
+                try Task.checkCancellation()
+                guard let url = enumerator?.nextObject() as? URL else {
+                    finished = true
+                    enumerator = nil
+                    if let error = failure.error { throw error }
+                    break
+                }
+                if let error = failure.error { throw error }
+                let values = try? url.resourceValues(forKeys: keys)
+                if values?.isSymbolicLink == true || isExcluded(url, root: root, rules: rules) {
+                    if values?.isDirectory == true { enumerator?.skipDescendants() }
+                    continue
+                }
+                if let record = makeRecord(for: url, root: indexRoot, values: values) { batch.append(record) }
+            }
+            return batch.isEmpty ? nil : batch
         }
     }
 
@@ -68,7 +101,15 @@ public enum FileIndexScanner {
         root: URL,
         keys: Set<URLResourceKey>
     ) -> FileIndexRecord? {
-        guard let values = try? url.resourceValues(forKeys: keys) else { return nil }
+        makeRecord(for: url, root: root, values: try? url.resourceValues(forKeys: keys))
+    }
+
+    private static func makeRecord(
+        for url: URL,
+        root: URL,
+        values: URLResourceValues?
+    ) -> FileIndexRecord? {
+        guard let values, values.isSymbolicLink != true else { return nil }
         return FileIndexRecord(
             path: url.path,
             rootPath: root.path,

@@ -3,17 +3,29 @@ import CoreGraphics
 import Foundation
 
 public protocol ScreenshotCapturing: Sendable {
+    func recentArtifacts() async throws -> [ScreenshotArtifact]
+    func freezeSelectionContent() async throws -> ScreenshotSelectionContent
     func availableSelectionContent() async throws -> ScreenshotSelectionContent
     func capture(_ request: ScreenshotCaptureRequest) async throws
     func captureArtifact(_ request: ScreenshotCaptureRequest) async throws -> ScreenshotArtifact?
     func sampleColor(_ request: ScreenshotColorSampleRequest) async throws -> ScreenshotColorSample
     func recognize(_ request: ScreenshotRecognitionRequest) async throws -> ScreenshotRecognitionResult
     func exportArtifact(_ artifact: ScreenshotArtifact, to destinationURL: URL) async throws -> URL
+    func exportArtifact(
+        _ artifact: ScreenshotArtifact,
+        to destinationURL: URL,
+        allowsOverwrite: Bool
+    ) async throws -> URL
     func deleteArtifact(_ artifact: ScreenshotArtifact) async throws
     func capturePrimaryDisplay() async throws
 }
 
 public extension ScreenshotCapturing {
+    func recentArtifacts() async throws -> [ScreenshotArtifact] { [] }
+    func freezeSelectionContent() async throws -> ScreenshotSelectionContent {
+        try await availableSelectionContent()
+    }
+
     func availableSelectionContent() async throws -> ScreenshotSelectionContent {
         throw ScreenshotFeatureError.targetUnavailable
     }
@@ -40,6 +52,14 @@ public extension ScreenshotCapturing {
 
     func exportArtifact(_ artifact: ScreenshotArtifact, to destinationURL: URL) async throws -> URL {
         throw ScreenshotFeatureError.targetUnavailable
+    }
+
+    func exportArtifact(
+        _ artifact: ScreenshotArtifact,
+        to destinationURL: URL,
+        allowsOverwrite: Bool
+    ) async throws -> URL {
+        try await exportArtifact(artifact, to: destinationURL)
     }
 
     func deleteArtifact(_ artifact: ScreenshotArtifact) async throws {

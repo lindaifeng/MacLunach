@@ -59,7 +59,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: me.touch.launcher
         PRODUCT_NAME: 一念
-        MARKETING_VERSION: 1.0
+        MARKETING_VERSION: 1.0.0
         CURRENT_PROJECT_VERSION: 1
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # 保留既有模块名，避免对测试及内部 Swift 导入造成无关迁移。
@@ -110,7 +110,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: me.touch.launcher.ScreenshotService
         PRODUCT_NAME: ScreenshotService
-        MARKETING_VERSION: 1.0
+        MARKETING_VERSION: 1.0.0
         CURRENT_PROJECT_VERSION: 1
         CODE_SIGNING_ALLOWED: YES
         CODE_SIGN_STYLE: Manual
@@ -140,7 +140,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: me.touch.launcher.FileActionService
         PRODUCT_NAME: FileActionService
-        MARKETING_VERSION: 1.0
+        MARKETING_VERSION: 1.0.0
         CURRENT_PROJECT_VERSION: 1
         CODE_SIGNING_ALLOWED: YES
         CODE_SIGN_STYLE: Manual
@@ -175,7 +175,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: me.touch.launcher.FinderExtension
         PRODUCT_NAME: FinderExtension
-        MARKETING_VERSION: 1.0
+        MARKETING_VERSION: 1.0.0
         CURRENT_PROJECT_VERSION: 1
         CODE_SIGNING_ALLOWED: YES
         CODE_SIGN_STYLE: Manual

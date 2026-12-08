@@ -25,26 +25,26 @@ final class ThemeStoreTests: XCTestCase {
 
         let store = ThemeStore(defaults: defaults, arguments: [])
 
-        XCTAssertEqual(store.theme, .day)
-        XCTAssertEqual(defaults.string(forKey: ThemeStore.storageKey), "day")
+        XCTAssertEqual(store.theme, .glacierLight)
+        XCTAssertEqual(defaults.string(forKey: ThemeStore.storageKey), "glacier-light")
     }
 
     @MainActor
     func testCommandLineAcceptsCurrentAndLegacyIdentifiers() {
         XCTAssertEqual(
             ThemeStore(defaults: defaults, arguments: ["--appearance-theme=night"]).theme,
-            .night
+            .glacierDark
         )
         XCTAssertEqual(
-            ThemeStore(defaults: defaults, arguments: ["--appearance-theme=crystal"]).theme,
-            .defaultGlass
+            ThemeStore(defaults: defaults, arguments: ["--appearance-theme=bronze-light"]).theme,
+            .bronzeLight
         )
     }
 
     @MainActor
     func testUnknownThemeFallsBackToDefault() {
         defaults.set("missing-theme", forKey: ThemeStore.storageKey)
-        XCTAssertEqual(ThemeStore(defaults: defaults, arguments: []).theme, .defaultGlass)
+        XCTAssertEqual(ThemeStore(defaults: defaults, arguments: []).theme, .default)
     }
 
     @MainActor

@@ -38,3 +38,9 @@ import Testing
     #expect(SearchRanking.score(webAction, query: "baidu") > 0)
     #expect(SearchRanking.score(webAction, query: "do") == 0)
 }
+
+@Test func frequentWeakMatchCannotOvertakeExactMatch() {
+    let exact = SearchResult(title: "Finder", kind: .application)
+    let frequent = SearchResult(title: "Finder Helper", kind: .application, baseScore: 100_000)
+    #expect(SearchRanking.sort([frequent, exact], query: "finder").first?.title == "Finder")
+}

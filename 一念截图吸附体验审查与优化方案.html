@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>一念截图吸附体验审查与优化方案</title>
+  <style>
+    :root {
+      --bg: #f6f7fb;
+      --card: #ffffff;
+      --text: #17202a;
+      --muted: #5f6b78;
+      --line: #e5e9f0;
+      --accent: #2563eb;
+      --accent-soft: #e8efff;
+      --good: #0f766e;
+      --warn: #b45309;
+      --bad: #b91c1c;
+      --fact: #0f766e;
+      --obs: #2563eb;
+      --assumption: #7c3aed;
+      --risk: #b45309;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(circle at top left, rgba(37,99,235,.10), transparent 30%),
+        radial-gradient(circle at top right, rgba(124,58,237,.08), transparent 25%),
+        linear-gradient(180deg, #fbfcff 0%, var(--bg) 18%, var(--bg) 100%);
+    }
+    main { max-width: 1120px; margin: 0 auto; padding: 28px 20px 48px; }
+    .hero {
+      background: linear-gradient(180deg, rgba(255,255,255,.92), rgba(255,255,255,.98));
+      border: 1px solid rgba(229,233,240,.9);
+      border-radius: 24px;
+      padding: 28px 28px 24px;
+      box-shadow: 0 12px 40px rgba(15, 23, 42, .06);
+    }
+    h1 { margin: 0 0 10px; font-size: 34px; line-height: 1.1; letter-spacing: -0.02em; }
+    .sub { margin: 0; color: var(--muted); font-size: 15px; line-height: 1.8; }
+    .meta { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
+    .pill { display:inline-flex; align-items:center; gap:6px; padding:6px 10px; border-radius:999px; background:#f1f5f9; border:1px solid #e2e8f0; color:#334155; font-size:12px; }
+    .section { margin-top: 22px; }
+    .card {
+      background: rgba(255,255,255,.92);
+      border: 1px solid rgba(229,233,240,.92);
+      border-radius: 20px;
+      padding: 20px 20px 18px;
+      box-shadow: 0 8px 30px rgba(15, 23, 42, .045);
+    }
+    .grid { display: grid; gap: 14px; }
+    .grid.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    h2 { margin: 0 0 12px; font-size: 20px; }
+    h3 { margin: 0 0 8px; font-size: 15px; }
+    p { margin: 0 0 10px; line-height: 1.85; }
+    ul { margin: 8px 0 0; padding-left: 20px; color: var(--text); }
+    li { margin: 6px 0; line-height: 1.8; }
+    .tag { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; font-size:12px; margin-right:6px; border:1px solid transparent; }
+    .tag.fact { background:#ecfdf5; color:var(--fact); border-color:#a7f3d0; }
+    .tag.obs { background:#eff6ff; color:var(--obs); border-color:#bfdbfe; }
+    .tag.assumption { background:#f5f3ff; color:var(--assumption); border-color:#ddd6fe; }
+    .tag.risk { background:#fff7ed; color:var(--risk); border-color:#fed7aa; }
+    .item { border-top:1px solid var(--line); padding-top:12px; margin-top:12px; }
+    .item:first-child { border-top:none; padding-top:0; margin-top:0; }
+    .score { display:flex; gap:6px; margin-top:8px; }
+    .dot { width:10px; height:10px; border-radius:999px; background:#dbe3ec; }
+    .dot.on { background: var(--accent); }
+    table { width:100%; border-collapse: collapse; margin-top: 10px; overflow:hidden; border-radius:14px; border:1px solid var(--line); }
+    th, td { border-bottom:1px solid var(--line); padding:10px 12px; text-align:left; vertical-align:top; }
+    th { background:#f8fafc; font-size:13px; color:#334155; }
+    td { background:#fff; font-size:13px; line-height:1.75; color:#1f2937; }
+    tr:last-child td { border-bottom:none; }
+    code { background:#f1f5f9; border:1px solid #e2e8f0; border-radius:6px; padding:1px 5px; font-size:12px; }
+    .callout { border-left: 4px solid var(--accent); background: linear-gradient(180deg, #eff6ff, #f8fbff); border-radius: 12px; padding: 12px 14px; }
+    .footer { margin-top: 18px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+    @media (max-width: 900px) { .grid.two, .grid.three { grid-template-columns: 1fr; } h1 { font-size: 28px; } }
+  </style>
+</head>
+<body>
+  <main>
+    <section class="hero">
+      <h1>一念截图吸附体验审查与优化方案</h1>
+      <p class="sub">
+        本报告只针对 beta.9 现有的“窗口默认吸附 + 卡片粗收紧 + Tab 循环 + Option 整窗 + 桌面整屏”方案做体检。
+        结论分三类标注：<span class="tag fact">代码事实</span>、<span class="tag obs">实测反馈</span>、<span class="tag assumption">对 QQ 的假设</span>，避免把推测写成事实。
+      </p>
+      <div class="meta">
+        <div class="pill">审查对象：beta.9 吸附交互</div>
+        <div class="pill">约束：冻结帧 + 窗口元数据，不读 AX，不增权限</div>
+        <div class="pill">目标：尽量接近 QQ 截图的“稳定、贴边、不过度吸附”</div>
+      </div>
+    </section>
+
+    <section class="section card">
+      <h2>1. 当前实现到底哪里没达到 QQ 体验</h2>
+      <div class="grid two">
+        <div class="item">
+          <h3><span class="tag fact">代码事实</span>卡片识别仍偏“粗且边界不够稳”</h3>
+          <p>当前只在窗口内部识别 <code>≥64×64pt</code> 的大块内容；且颜色分割依赖“局部相邻差”加“窗口硬边界”。这能挡住行条、图标、分割线，但副作用是：同窗口内的细边框卡片、弱对比面板、深色/透明叠加层，常常要么吸得过大，要么直接回退整窗。</p>
+          <div class="score" aria-label="优先级 P1">
+            <span class="dot on"></span><span class="dot on"></span><span class="dot on"></span>
+          </div>
+          <p style="margin-top:8px;color:var(--muted)">优先级：P1。这是最影响“看起来不如 QQ 贴边”的主因。</p>
+        </div>
+        <div class="item">
+          <h3><span class="tag fact">代码事实</span>窗口级吸附是稳定的，但交互不够“顺滑”</h3>
+          <p>窗口默认吸附依赖 ScreenCaptureKit 几何，准确度没问题；问题在切换手感：Tab 循环堆叠窗口、Option 强制整窗、桌面整屏候选，都是可用但略显“离散”的操作。QQ 的感觉更像“指针一动，选区就跟着贴过去”，不需要用户意识到“现在在哪个候选里”。</p>
+          <div class="score" aria-label="优先级 P1">
+            <span class="dot on"></span><span class="dot on"></span><span class="dot on"></span>
+          </div>
+          <p style="margin-top:8px;color:var(--muted)">优先级：P1。这决定“跟手性”和第一印象。</p>
+        </div>
+        <div class="item">
+          <h3><span class="tag fact">代码事实</span>多层候选间缺少统一“置信度”排序</h3>
+          <p>当前候选来源有：整窗、整屏、卡片区域、手动拖拽、Tab 堆叠、Option 强制整窗。它们各自可用，但缺少一个统一的“当前指针到底更想要哪个”的评分。结果是某些边界附近会在相邻候选之间来回切换，视觉上像“吸附乱跑”。</p>
+          <div class="score" aria-label="优先级 P2">
+            <span class="dot on"></span><span class="dot on"></span><span class="dot"></span>
+          </div>
+          <p style="margin-top:8px;color:var(--muted)">优先级：P2。它解释“为什么有时候感觉不够聪明”。</p>
+        </div>
+        <div class="item">
+          <h3><span class="tag fact">代码事实</span>卡片识别的几何边界仍有误差</h3>
+          <p>卡片收紧用的是连通域外接框 + 窗口裁剪。对纯色卡片很有效，但对圆角卡片、弱边界卡片、同背景但视觉分离的面板，仍会贴到更大的父块，或者把部分父背景吸进去。QQ 更像直接贴合“人眼边界”。</p>
+          <div class="score" aria-label="优先级 P2">
+            <span class="dot on"></span><span class="dot on"></span><span class="dot"></span>
+          </div>
+          <p style="margin-top:8px;color:var(--muted)">优先级：P2。这是“看起来差不多，但不够贴”的核心差异。</p>
+        </div>
+        <div class="item">
+          <h3><span class="tag fact">代码事实</span>整屏候选默认只出现在“非窗口区域”</h3>
+          <p>这保证了窗口吸附优先，但也让“快速截整屏”不如 QQ 直观。用户需要先意识到“鼠标要挪到桌面”才出现整屏候选；在堆叠多窗口场景里，这一步感知成本偏高。</p>
+          <div class="score" aria-label="优先级 P3">
+            <span class="dot on"></span><span class="dot"></span><span class="dot"></span>
+          </div>
+          <p style="margin-top:8px;color:var(--muted)">优先级：P3。它不影响正确性，影响发现成本。</p>
+        </div>
+        <div class="item">
+          <h3><span class="tag fact">代码事实</span>标注阶段已避免误吸附，但“框选阶段手感”仍可更稳</h3>
+          <p>选区确认后不再吸附是正确方向；但框选阶段如果识别结果忽大忽小，用户会觉得“我还没决定，它一直在自己跳”。这通常来自候选切换缺少迟滞。</p>
+          <div class="score" aria-label="优先级 P2">
+            <span class="dot on"></span><span class="dot on"></span><span class="dot"></span>
+          </div>
+          <p style="margin-top:8px;color:var(--muted)">优先级：P2。迟滞是“好用”和“烦躁”的分水岭。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section card">
+      <h2>2. 和 QQ 的差距，可以归到 4 个维度</h2>
+      <table>
+        <thead>
+          <tr><th>维度</th><th>你现在的实现</th><th>QQ 更像什么</th><th>差距本质</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>贴边感</b></td>
+            <td>窗口层稳定，卡片层靠颜色外接框</td>
+            <td><span class="tag assumption">推测</span> 更像“几何边界 + 轻识别”</td>
+            <td>QQ 更依赖边界形态与层次，而不是单纯颜色分割</td>
+          </tr>
+          <tr>
+            <td><b>跟手性</b></td>
+            <td>候选切换明确，但边界略跳</td>
+            <td><span class="tag assumption">推测</span> 更像带迟滞的吸附</td>
+            <td>缺少候选滞回与稳定窗口</td>
+          </tr>
+          <tr>
+            <td><b>可控性</b></td>
+            <td>Tab/Option/手动拖拽都在</td>
+            <td><span class="tag assumption">推测</span> 更像默认正确、少要用户操作</td>
+            <td>你的控制项可用，但需要“更懂默认”</td>
+          </tr>
+          <tr>
+            <td><b>容错</b></td>
+            <td>识别失败回退整窗，拖拽兜底</td>
+            <td><span class="tag assumption">推测</span> 更像失败时仍给出合理次优解</td>
+            <td>需要更明确的“次优候选”策略，而不是直接回退</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="callout" style="margin-top:12px">
+        <b>结论：</b>beta.9 已经解决“窗口层正确”这个大前提；真正还差的是“卡片层贴边”和“候选切换手感”。如果要更像 QQ，不是继续追控件级识别，而是把窗口内的卡片识别做得更像“UI 面板级几何吸附”。
+      </div>
+    </section>
+
+    <section class="section card">
+      <h2>3. 建议的优化方案：按优先级分三档</h2>
+      <div class="grid three">
+        <div class="item">
+          <h3>P0｜先把手感做稳</h3>
+          <ul>
+            <li><b>候选滞回：</b>为悬停候选加 20~30ms 的稳定窗口与 3~6pt 的距离迟滞，避免在边界附近来回跳。</li>
+            <li><b>默认优先级固定：</b>窗口 &gt; 卡片 &gt; 整屏，只有明显命中卡片边界时才收紧；命中不清时宁可整窗。</li>
+            <li><b>卡片最小命中约束：</b>卡片候选必须同时满足尺寸阈值与“边界覆盖指针”才进入候选，减少“看起来吸到，但其实是父区域”的情况。</li>
+          </ul>
+        </div>
+        <div class="item">
+          <h3>P1｜把卡片层做成“面板级几何吸附”</h3>
+          <ul>
+            <li><b>引入矩形候选器：</b>在冻结帧上找“大矩形轮廓/边界框”候选，不追求控件级，只找窗口内的大面板。</li>
+            <li><b>双阈值：</b>颜色相似度和边缘强度分开；边缘强但颜色差小时也允许成区。</li>
+            <li><b>候选裁剪更保守：</b>卡片结果再做一次“最小外接矩形 + 边距补偿”，比纯连通域外接框更贴近视觉边界。</li>
+          </ul>
+        </div>
+        <div class="item">
+          <h3>P2｜补齐交互细节，减少“奇怪位置”</h3>
+          <ul>
+            <li><b>堆叠切换改为更接近直觉：</b>Tab 保留，但默认显示当前候选的层级提示更轻一些，避免打断。</li>
+            <li><b>整屏入口更显性：</b>除桌面悬停外，增加一个固定快捷入口（例如按 <code>Enter</code> 后仍可在界面显式看到“整屏”候选）。</li>
+            <li><b>失败时给次优候选：</b>识别失败时优先给“窗口内最大内容块”而不是直接整窗，减少回退感。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="section card">
+      <h2>4. 我建议你下一步先做什么</h2>
+      <table>
+        <thead>
+          <tr><th>建议顺序</th><th>做什么</th><th>为什么先做</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>1</td>
+            <td>把候选滞回和默认优先级先稳定下来</td>
+            <td>这是最容易立刻提升“像 QQ”手感的部分，成本最低</td>
+          </tr>
+          <tr>
+            <td>2</td>
+            <td>做窗口内“面板级几何吸附”，不要追控件级</td>
+            <td>与你的目标粒度一致，且能直接改善卡片贴边</td>
+          </tr>
+          <tr>
+            <td>3</td>
+            <td>补“失败时的次优候选”策略</td>
+            <td>减少识别不稳带来的跳变感，观感会比现在顺很多</td>
+          </tr>
+        </tbody>
+      </table>
+      <p style="margin-top:12px">如果你认可，我下一轮可以直接按这条路线改代码：先加候选滞回与默认优先级，再做面板级几何吸附，并给你出一个新的内测包复测。</p>
+    </section>
+
+    <div class="footer">
+      说明：这份报告没有声称 QQ 内部实现，只基于你给的实测反馈、当前代码事实和合理产品假设。若你能补一张 QQ 同场景截图，我可以把“窗口级/卡片级/候选切换”的差异再拆得更准。
+    </div>
+  </main>
+</body>
+</html>

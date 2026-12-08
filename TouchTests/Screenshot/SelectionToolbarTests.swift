@@ -1,10 +1,70 @@
 import AppKit
 import CoreGraphics
+@preconcurrency import ScreenCaptureKit
 import ScreenshotFeature
 import XCTest
 @testable import 触达
 
 final class SelectionToolbarTests: XCTestCase {
+    @MainActor
+    func testNativePinPreservesSinglePixelDetailsInRealWindowCapture() async throws {
+        guard CGPreflightScreenCaptureAccess() else { throw XCTSkip("需要屏幕录制权限验证真实钉图像素") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("touch-native-pin-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 800, pixelsHigh: 400,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let pixels = try XCTUnwrap(bitmap.bitmapData)
+        for y in 0..<400 {
+            for x in 0..<800 {
+                let offset = y * bitmap.bytesPerRow + x * 4
+                let value: UInt8 = x.isMultiple(of: 2) ? 0 : 255
+                pixels[offset] = value; pixels[offset + 1] = value; pixels[offset + 2] = value; pixels[offset + 3] = 255
+            }
+        }
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: root.appendingPathComponent("native.png"))
+        let screen = try XCTUnwrap(NSScreen.main)
+        let scale = screen.backingScaleFactor
+        let id = UUID()
+        let manager = ScreenshotPinWindowManager(pathsProvider: { ScreenshotFeaturePaths(rootURL: root) })
+        try manager.pin(.init(id: id, createdAt: .now, captureMode: .region, relativePath: "native.png",
+            thumbnailRelativePath: nil, pointSize: .init(width: 800 / scale, height: 400 / scale),
+            pixelSize: .init(width: 800, height: 400), uniformTypeIdentifier: "public.png", sha256: "fixture", displays: []),
+            preferredFrame: CGRect(x: screen.frame.minX + 40, y: screen.frame.minY + 40, width: 800 / scale, height: 400 / scale))
+        let panel = try XCTUnwrap(NSApp.windows.first { $0.identifier?.rawValue == "screenshot.pin.\(id.uuidString)" })
+        defer { panel.close() }
+        try await Task.sleep(for: .milliseconds(300))
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let window = try XCTUnwrap(content.windows.first { $0.windowID == CGWindowID(panel.windowNumber) })
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let configuration = SCStreamConfiguration()
+        configuration.width = 800; configuration.height = 400
+        configuration.showsCursor = false
+        configuration.ignoreShadowsSingleWindow = true
+        let rendered = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        XCTAssertEqual(rendered.width, 800)
+        XCTAssertEqual(rendered.height, 400)
+        var bytes = [UInt8](repeating: 0, count: 800 * 400 * 4)
+        try bytes.withUnsafeMutableBytes { buffer in
+            let context = try XCTUnwrap(CGContext(data: buffer.baseAddress, width: 800, height: 400,
+                bitsPerComponent: 8, bytesPerRow: 800 * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.interpolationQuality = .none
+            context.draw(rendered, in: CGRect(x: 0, y: 0, width: 800, height: 400))
+        }
+        // 避开底部透明度控件；一像素黑白线一旦被缩放或模糊，便会出现中间灰色。
+        var changedChannels = 0
+        for y in 150..<250 {
+            for x in 24..<280 {
+                let expected: UInt8 = x.isMultiple(of: 2) ? 0 : 255
+                let offset = (y * 800 + x) * 4
+                for channel in 0..<3 where bytes[offset + channel] != expected { changedChannels += 1 }
+            }
+        }
+        XCTAssertEqual(changedChannels, 0, "默认原比例钉图必须完整保留一像素线条，不能产生灰色插值")
+    }
+
     @MainActor
     func testPinnedImageUsesOriginalPixelsAndOnlyOverlaysOpacitySlider() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -38,8 +98,15 @@ final class SelectionToolbarTests: XCTestCase {
         try XCTUnwrap(representation.representation(using: .png, properties: [:])).write(to: imageURL)
 
         let id = UUID()
-        let backingScale = NSScreen.main?.backingScaleFactor ?? 2
+        let targetScreen = try XCTUnwrap(NSScreen.main)
+        let backingScale = targetScreen.backingScaleFactor
         let nativeSize = CGSize(width: 800 / backingScale, height: 400 / backingScale)
+        let preferredFrame = CGRect(
+            x: targetScreen.frame.minX + 40,
+            y: targetScreen.frame.minY + 40,
+            width: nativeSize.width,
+            height: nativeSize.height
+        )
         let artifact = ScreenshotArtifact(
             id: id,
             createdAt: Date(),
@@ -62,7 +129,7 @@ final class SelectionToolbarTests: XCTestCase {
         })
         try manager.pin(
             artifact,
-            preferredFrame: CGRect(x: 180, y: 220, width: nativeSize.width, height: nativeSize.height)
+            preferredFrame: preferredFrame
         )
         let panel = try XCTUnwrap(NSApp.windows.first {
             $0.identifier?.rawValue == "screenshot.pin.\(id.uuidString)"
@@ -79,6 +146,13 @@ final class SelectionToolbarTests: XCTestCase {
         XCTAssertFalse(identifiers.contains("screenshot.pin.scale"))
         XCTAssertEqual(sourceImageView.accessibilityHelp(), "原始分辨率 800 × 400 像素")
         XCTAssertEqual(sourceImageView.layer?.contentsScale, backingScale)
+        let layerContents = try XCTUnwrap(sourceImageView.layer?.contents)
+        XCTAssertEqual(CFGetTypeID(layerContents as CFTypeRef), CGImage.typeID)
+        let layerImage = layerContents as! CGImage
+        XCTAssertEqual(layerImage.width, 800)
+        XCTAssertEqual(layerImage.height, 400)
+        XCTAssertEqual(sourceImageView.layer?.minificationFilter, .nearest)
+        XCTAssertEqual(sourceImageView.layer?.magnificationFilter, .nearest)
         XCTAssertEqual(sourceImageView.alphaValue, 0.42, accuracy: 0.001)
         XCTAssertTrue(panel.collectionBehavior.contains(.canJoinAllSpaces))
         XCTAssertEqual(panel.frame.width, nativeSize.width, accuracy: 0.5)
@@ -87,8 +161,8 @@ final class SelectionToolbarTests: XCTestCase {
             nativeSize.height + ScreenshotPinLayout.controlBarHeight,
             accuracy: 0.5
         )
-        XCTAssertEqual(panel.frame.minX, 180, accuracy: 0.5)
-        XCTAssertEqual(panel.frame.maxY, 220 + nativeSize.height, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.minX, preferredFrame.minX, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.maxY, preferredFrame.maxY, accuracy: 0.5)
         XCTAssertLessThanOrEqual(ScreenshotPinLayout.controlBarHeight, 40)
 
         let initialWidth = panel.frame.width
@@ -103,6 +177,16 @@ final class SelectionToolbarTests: XCTestCase {
         let scrollEvent = try XCTUnwrap(NSEvent(cgEvent: cgEvent))
         try XCTUnwrap(panel.contentView).scrollWheel(with: scrollEvent)
         XCTAssertGreaterThan(panel.frame.width, initialWidth)
+        let rightClick = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: .init(x: 20, y: 20),
+            modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1))
+        try XCTUnwrap(panel.contentView).rightMouseDown(with: rightClick)
+        let menu = try XCTUnwrap(NSApp.windows.first { $0.accessibilityIdentifier() == "screenshot.pin.menu" })
+        let nativeAction = try XCTUnwrap(menu.contentView?.accessibilityCustomActions()?.first { $0.name == "原始比例 100%" })
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(nativeAction.selector), to: nativeAction.target, from: nil))
+        let currentNativeSize = ScreenshotPinImageMetrics.nativePointSize(pixelSize: .init(width: 800, height: 400), backingScale: panel.backingScaleFactor)
+        XCTAssertEqual(panel.frame.width, currentNativeSize.width, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.height, currentNativeSize.height, accuracy: 0.5)
 
         // 选区是钉图初始几何的真值；即使原图像素与选区不匹配，初始大小也必须严格相同。
         let selectedSizeID = UUID()
@@ -119,8 +203,8 @@ final class SelectionToolbarTests: XCTestCase {
             displays: []
         )
         let selectedSizePreferredFrame = CGRect(
-            x: 460,
-            y: 180,
+            x: targetScreen.frame.minX + 460,
+            y: targetScreen.frame.minY + 180,
             width: 96,
             height: 48
         )
@@ -150,6 +234,39 @@ final class SelectionToolbarTests: XCTestCase {
             layout.contentSize(forRequestedWidth: 900),
             CGSize(width: 900, height: 450 + ScreenshotPinLayout.controlBarHeight)
         )
+    }
+
+    @MainActor
+    func testSelectionOverlayPrefersMouseDisplayInsteadOfMainDisplay() {
+        let content = ScreenshotSelectionContent(
+            displays: [
+                .init(
+                    id: 101,
+                    frame: .init(x: 0, y: 0, width: 1_440, height: 900),
+                    pixelSize: .init(width: 2_880, height: 1_800),
+                    scaleFactor: 2
+                ),
+                .init(
+                    id: 202,
+                    frame: .init(x: 1_440, y: 0, width: 2_560, height: 1_440),
+                    pixelSize: .init(width: 2_560, height: 1_440),
+                    scaleFactor: 1
+                )
+            ],
+            windows: []
+        )
+
+        XCTAssertEqual(
+            SelectionOverlayController.preferredDisplayID(
+                in: content,
+                mouseDisplayID: 202
+            ),
+            202
+        )
+        XCTAssertNil(SelectionOverlayController.preferredDisplayID(
+            in: content,
+            mouseDisplayID: 303
+        ))
     }
 
     func testPinWheelScaleTracksDeltasInRealTimeAndClampsRange() {
@@ -248,6 +365,38 @@ final class SelectionToolbarTests: XCTestCase {
         [view] + view.subviews.flatMap(descendants(of:))
     }
 
+    @MainActor
+    func testToolbarConfigurationKeepsCompletionActionsAndHidesDisabledTools() {
+        var configuration = ScreenshotFeatureConfiguration()
+        configuration.showsPinAction = false
+        configuration.showsAnnotationToolbar = false
+        let delegate = UXToolbarDelegate()
+        let toolbar = SelectionToolbarView(delegate: delegate, configuration: configuration)
+        let identifiers = Set(descendants(of: toolbar).compactMap { $0.identifier?.rawValue })
+        XCTAssertFalse(identifiers.contains("screenshot.selection.toolbar.pin"))
+        XCTAssertFalse(identifiers.contains("screenshot.selection.toolbar.rectangle"))
+        XCTAssertTrue(identifiers.contains("screenshot.selection.toolbar.copy"))
+        XCTAssertTrue(identifiers.contains("screenshot.selection.toolbar.save"))
+    }
+
+    func testFrozenColorSamplerUsesTopLeftRetinaPixelsAndRejectsOutsidePoints() throws {
+        let bytes: [UInt8] = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 12, 34, 56, 255]
+        let data = Data(bytes)
+        let provider = try XCTUnwrap(CGDataProvider(data: data as CFData))
+        let image = try XCTUnwrap(CGImage(width: 2, height: 2, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 8,
+            space: try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let display = ScreenshotDisplayDescriptor(id: 1, frame: .init(x: -10, y: -8, width: 1, height: 1),
+            pixelSize: .init(width: 2, height: 2), scaleFactor: 2)
+        XCTAssertEqual(FrozenScreenshotPixelSampler.color(image: image, display: display, point: .init(x: -9.75, y: -7.75)),
+            ScreenshotColor(red: 255, green: 0, blue: 0))
+        XCTAssertEqual(FrozenScreenshotPixelSampler.color(image: image, display: display, point: .init(x: -9.25, y: -7.25)),
+            ScreenshotColor(red: 12, green: 34, blue: 56))
+        XCTAssertNil(FrozenScreenshotPixelSampler.color(image: image, display: display, point: .init(x: -9, y: -8)))
+        XCTAssertNil(FrozenScreenshotPixelSampler.color(image: image, display: display, point: .init(x: -10.1, y: -8)))
+    }
+
     func testReferenceOrderMatchesQQVideo() {
         XCTAssertEqual(
             SelectionToolbarItem.referenceOrder,
@@ -268,6 +417,7 @@ final class SelectionToolbarTests: XCTestCase {
                 .beautify,
                 .scrollingCapture,
                 .gifRecording,
+                .colorPicker,
                 .recognizeText,
                 .translate,
                 .pin,
@@ -396,7 +546,7 @@ final class SelectionToolbarTests: XCTestCase {
         )
         XCTAssertEqual(
             SelectionToolbarItem.referenceOrder.filter { $0.kind == .recognition },
-            [.recognizeText, .translate]
+            [.colorPicker, .recognizeText, .translate]
         )
         XCTAssertEqual(
             SelectionToolbarItem.referenceOrder.filter { $0.kind == .completion },
@@ -478,4 +628,14 @@ final class SelectionToolbarTests: XCTestCase {
         XCTAssertGreaterThan(frame.intersection(bounds).width, 0)
         XCTAssertGreaterThan(frame.intersection(bounds).height, 0)
     }
+}
+
+@MainActor
+private final class UXToolbarDelegate: SelectionToolbarViewDelegate {
+    func selectionToolbar(_ toolbar: SelectionToolbarView, didChoose item: SelectionToolbarItem) {}
+    func selectionToolbar(_ toolbar: SelectionToolbarView, didChooseSticker value: String) {}
+    func selectionToolbar(_ toolbar: SelectionToolbarView, didChooseWatermark value: String) {}
+    func selectionToolbar(_ toolbar: SelectionToolbarView, didChooseBeautify preset: SelectionBeautifyPreset) {}
+    func selectionToolbar(_ toolbar: SelectionToolbarView, setWindowShadowIncluded included: Bool) {}
+    func selectionToolbar(_ toolbar: SelectionToolbarView, didChange options: SelectionAnnotationOptions) {}
 }

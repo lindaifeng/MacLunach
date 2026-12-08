@@ -288,16 +288,22 @@ public struct FinderMenuBuilder: Sendable {
     }
 
     private func canPaste(_ snapshot: MoveClipboardSnapshot, into destination: URL) -> Bool {
-        snapshot.items.allSatisfy { item in
+        let resolvedDestination = destination.standardizedFileURL.resolvingSymlinksInPath()
+        return snapshot.items.allSatisfy { item in
             let source = item.url.standardizedFileURL
             guard item.isDirectory else { return source != destination }
-            return destination != source && !destination.path.hasPrefix(source.path + "/")
+            let resolvedSource = source.resolvingSymlinksInPath()
+            return resolvedDestination != resolvedSource
+                && !resolvedDestination.path.lowercased().hasPrefix(resolvedSource.path.lowercased() + "/")
         }
     }
 
     private func isDirectory(_ url: URL) -> Bool {
-        var value = ObjCBool(false)
-        return FileManager.default.fileExists(atPath: url.path, isDirectory: &value) && value.boolValue
+        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey]) else {
+            var value = ObjCBool(false)
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &value) && value.boolValue
+        }
+        return values.isDirectory == true && values.isSymbolicLink != true && values.isPackage != true
     }
 }
 

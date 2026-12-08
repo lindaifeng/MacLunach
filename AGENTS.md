@@ -199,7 +199,7 @@ Release 构建再接入真正的 App Group。不要为了本地 Debug 测试硬�
 ## 9. 签名、权限与本地测试
 
 - Debug 可运行构建必须使用钥匙串中的稳定 `Apple Development` 签名。
-- 禁止使用 `CODE_SIGNING_ALLOWED=NO`、`CODE_SIGN_IDENTITY=-` 或 ad-hoc 签名产出供用户运行的 App、Extension 或 XPC。
+- Release 内测交付采用 `arm64 + x86_64` 双架构构建，再对 App、Extension 和 XPC 从内到外执行 ad-hoc 签名，最后打包 DMG；允许在该流程的编译阶段使用 `CODE_SIGNING_ALLOWED=NO`，并使用 `Scripts/package-adhoc-release.sh` 完成签名和打包。
 - 不要在源码或 `project.yml` 中写死不存在的 Apple ID、Team ID 或 provisioning profile；构建脚本应从本机钥匙串解析可用签名身份。
 - 当前稳定签名由脚本自动从钥匙串读取；不要擅自替换用户的签名身份。正式共享能力使用 Release entitlements，Debug 的本地中继不依赖 App Group。
 - 所有权限、系统扩展和恢复操作必须统一放在“设置 → 权限”；功能区详情页只显示状态摘要和跳转入口。权限页必须显示真实状态、用途说明和可执行恢复路径，不能显示一个点击后没有动作的“需要授权”。
@@ -209,6 +209,9 @@ Release 构建再接入真正的 App Group。不要为了本地 Debug 测试硬�
 ```bash
 # TouchKit 单元测试
 swift test --package-path Packages/TouchKit
+
+# Release 双架构内测包：ad-hoc 签名并生成 DMG
+Scripts/package-adhoc-release.sh
 
 # 超级右键：首次启用 Finder Extension（通常只需一次）
 Scripts/test-super-right.sh setup

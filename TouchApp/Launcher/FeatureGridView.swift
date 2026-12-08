@@ -14,7 +14,7 @@ struct ThemedScrollMetrics: Equatable {
 
     var thumbHeight: CGFloat {
         guard viewportHeight > 0, contentHeight > 0 else { return 0 }
-        return max(34, viewportHeight * viewportHeight / contentHeight)
+        return min(viewportHeight, max(34, viewportHeight * viewportHeight / contentHeight))
     }
 
     var thumbOffset: CGFloat {
@@ -23,6 +23,18 @@ struct ThemedScrollMetrics: Equatable {
         guard maxOffset > 0 else { return 0 }
         return min(trackTravel, max(0, offset) / maxOffset * trackTravel)
     }
+    var maximumOffset: CGFloat { max(0, contentHeight - viewportHeight) }
+
+    func contentOffset(forThumbOffset position: CGFloat) -> CGFloat {
+        let travel = max(0, viewportHeight - thumbHeight)
+        guard travel > 0 else { return 0 }
+        return min(1, max(0, position / travel)) * maximumOffset
+    }
+
+    static func columnCount(availableWidth: CGFloat) -> Int {
+        max(1, min(3, Int((availableWidth + 16) / 276)))
+    }
+
 }
 
 struct ThemedScrollContentMetrics: Equatable {
@@ -41,25 +53,86 @@ struct ThemedScrollContentMetricsPreferenceKey: PreferenceKey {
 struct ThemedVerticalScrollBar: View {
     let metrics: ThemedScrollMetrics
     let theme: ThemeDefinition
+    let scrollTo: (CGFloat) -> Void
+    @State private var dragStart: CGFloat?
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         GeometryReader { geometry in
             if metrics.isScrollable {
-                let thumbHeight = min(geometry.size.height, max(34, metrics.thumbHeight))
-                let travel = max(0, geometry.size.height - thumbHeight)
-                let thumbOffset = min(travel, max(0, metrics.thumbOffset))
-
-                Capsule()
-                    .fill(theme.accent.color.opacity(0.58))
-                    .frame(width: 4, height: thumbHeight)
-                    .shadow(color: theme.accent.color.opacity(0.2), radius: 2)
-                    .offset(y: thumbOffset)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                ZStack(alignment: .top) {
+                    Capsule().fill(theme.shortcut.fill.color)
+                    Capsule()
+                        .fill(isFocused ? theme.interactiveAccent.color : theme.accent.color.opacity(0.58))
+                        .frame(width: isFocused ? 6 : 4, height: metrics.thumbHeight)
+                        .offset(y: metrics.thumbOffset)
+                }
+                .frame(width: 10, height: geometry.size.height)
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if dragStart == nil {
+                            isFocused = true
+                            let onThumb = value.startLocation.y >= metrics.thumbOffset
+                                && value.startLocation.y <= metrics.thumbOffset + metrics.thumbHeight
+                            dragStart = onThumb ? metrics.thumbOffset : value.startLocation.y - metrics.thumbHeight / 2
+                        }
+                        scrollTo(metrics.contentOffset(forThumbOffset: (dragStart ?? 0) + value.translation.height))
+                    }
+                    .onEnded { _ in dragStart = nil })
             }
         }
-        .frame(width: 14)
-        .accessibilityHidden(true)
-        .allowsHitTesting(false)
+        .frame(width: 18)
+        .focusable(metrics.isScrollable)
+        .focused($isFocused)
+        .focusEffectDisabled()
+        .onKeyPress(keys: [.upArrow, .downArrow, .pageUp, .pageDown, .home, .end]) { press in
+            guard press.modifiers.isEmpty, metrics.isScrollable else { return .ignored }
+            let target: CGFloat
+            switch press.key {
+            case .upArrow: target = metrics.offset - 40
+            case .downArrow: target = metrics.offset + 40
+            case .pageUp: target = metrics.offset - metrics.viewportHeight
+            case .pageDown: target = metrics.offset + metrics.viewportHeight
+            case .home: target = 0
+            case .end: target = metrics.maximumOffset
+            default: return .ignored
+            }
+            scrollTo(min(metrics.maximumOffset, max(0, target)))
+            return .handled
+        }
+        .accessibilityElement()
+        .accessibilityLabel("功能卡片滚动条")
+        .accessibilityValue("\(Int((metrics.maximumOffset > 0 ? min(1, max(0, metrics.offset / metrics.maximumOffset)) : 0) * 100))%")
+        .accessibilityAdjustableAction { direction in
+            let delta = direction == .increment ? metrics.viewportHeight : -metrics.viewportHeight
+            scrollTo(min(metrics.maximumOffset, max(0, metrics.offset + delta)))
+        }
+        .accessibilityHidden(!metrics.isScrollable)
+    }
+}
+
+/// 只获取局部视图所属的滚动容器，不搜索窗口或修改系统滚动条。
+private struct FeatureGridScrollTarget: NSViewRepresentable {
+    let request: ScrollRequest?
+    struct ScrollRequest: Equatable {
+        let id = UUID()
+        let offset: CGFloat
+    }
+    final class Coordinator { var appliedID: UUID? }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> NSView { NSView() }
+    func updateNSView(_ view: NSView, context: Context) {
+        guard let request, context.coordinator.appliedID != request.id,
+              let scrollView = view.enclosingScrollView,
+              let document = scrollView.documentView else { return }
+        context.coordinator.appliedID = request.id
+        let maximum = max(0, document.bounds.height - scrollView.contentView.bounds.height)
+        let offset = min(maximum, max(0, request.offset))
+        let y = document.isFlipped ? offset : maximum - offset
+        scrollView.contentView.scroll(to: NSPoint(x: scrollView.contentView.bounds.minX, y: y))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 }
 
@@ -89,140 +162,166 @@ struct FeatureGridView: View {
     @State private var shortcutErrorMessage: String?
     @State private var scrollMetrics = ThemedScrollMetrics(viewportHeight: 336)
     let theme: ThemeDefinition
+    var availableWidth: CGFloat = 860
+    var viewportHeight: CGFloat = 336
+    @State private var scrollRequest: FeatureGridScrollTarget.ScrollRequest?
+
+    private var columns: Int { ThemedScrollMetrics.columnCount(availableWidth: availableWidth - 24) }
+    private var gridWidth: CGFloat { CGFloat(columns) * 260 + CGFloat(columns - 1) * 16 }
+    private var itemCount: Int { featureStore.visiblePlugins.count + featureStore.launcherCustomActionKeys.count }
 
     var body: some View {
-        ZStack {
-            ScrollView(.vertical, showsIndicators: false) {
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.fixed(260), spacing: 16), count: 3),
-                    alignment: .center,
-                    spacing: 16
-                ) {
-                    ForEach(featureStore.visiblePlugins, id: \.manifest.id) { plugin in
-                        FeatureCardView(
-                            plugin: plugin,
-                            shortcut: featureStore.shortcut(for: plugin.manifest.id),
-                            state: featureStore.states[plugin.manifest.id] ?? .unloaded,
-                            panelPresence: featureStore.panelPresence(for: plugin.manifest.id),
-                            panelStatusText: featureStore.panelStatusText(for: plugin.manifest.id),
-                            theme: theme,
-                            action: { Task { await featureStore.perform(plugin.manifest.id) } },
-                            edit: {
-                                shortcutErrorMessage = nil
-                                editingFeatureID = plugin.manifest.id
-                            }
-                        )
-                        .draggable(plugin.manifest.id)
-                        .dropDestination(for: String.self) { featureIDs, _ in
-                            guard let sourceID = featureIDs.first else { return false }
-                            featureStore.move(sourceID, before: plugin.manifest.id, animated: !reduceMotion)
-                            return true
-                        }
-                        .background {
-                            RightClickCapture {
-                                shortcutErrorMessage = nil
-                                editingFeatureID = plugin.manifest.id
-                            }
-                        }
-                    }
-
-                    ForEach(featureStore.launcherCustomActionKeys, id: \.self) { key in
-                        if let action = featureStore.customAction(forLauncherKey: key) {
-                            CustomActionCardView(
-                                key: key,
-                                action: action,
-                                theme: theme
-                            ) {
-                                Task { await featureStore.performLauncherKey(key) }
-                            }
-                        }
-                    }
-                }
-                .padding(.vertical, 1)
-                .background {
-                    GeometryReader { geometry in
-                        Color.clear.preference(
-                            key: ThemedScrollContentMetricsPreferenceKey.self,
-                            value: ThemedScrollContentMetrics(
-                                height: geometry.size.height,
-                                minY: geometry.frame(in: .named("launcher-feature-grid-scroll")).minY
+        VStack(spacing: 6) {
+            ZStack {
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.fixed(260), spacing: 16), count: columns),
+                        alignment: .center,
+                        spacing: 16
+                    ) {
+                        ForEach(featureStore.visiblePlugins, id: \.manifest.id) { plugin in
+                            FeatureCardView(
+                                plugin: plugin,
+                                shortcut: featureStore.shortcut(for: plugin.manifest.id),
+                                state: featureStore.states[plugin.manifest.id] ?? .unloaded,
+                                panelPresence: featureStore.panelPresence(for: plugin.manifest.id),
+                                panelStatusText: featureStore.panelStatusText(for: plugin.manifest.id),
+                                theme: theme,
+                                action: { Task { await featureStore.perform(plugin.manifest.id) } },
+                                edit: {
+                                    shortcutErrorMessage = nil
+                                    editingFeatureID = plugin.manifest.id
+                                }
                             )
-                        )
-                    }
-                }
-            }
-            .coordinateSpace(name: "launcher-feature-grid-scroll")
-            .frame(width: 812, height: 336)
-            .onPreferenceChange(ThemedScrollContentMetricsPreferenceKey.self) { content in
-                scrollMetrics = ThemedScrollMetrics(
-                    contentHeight: content.height,
-                    viewportHeight: 336,
-                    offset: max(0, -content.minY)
-                )
-            }
-
-            ThemedVerticalScrollBar(metrics: scrollMetrics, theme: theme)
-                .frame(height: 336)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .padding(.trailing, 1)
-
-            if let editingFeatureID,
-               let plugin = featureStore.visiblePlugins.first(where: { $0.manifest.id == editingFeatureID }) {
-                theme.panel.tint.color.opacity(0.13)
-                    .contentShape(Rectangle())
-                    .onTapGesture { self.editingFeatureID = nil }
-                    .zIndex(10)
-
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("修改功能键位")
-                                .font(.system(size: 16, weight: .semibold, design: .rounded))
-                                .foregroundStyle(theme.text.secondary.color)
-                            Text(plugin.manifest.name)
-                                .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                                .foregroundStyle(theme.text.weak.color)
+                            .draggable(plugin.manifest.id)
+                            .dropDestination(for: String.self) { featureIDs, _ in
+                                guard let sourceID = featureIDs.first else { return false }
+                                featureStore.move(sourceID, before: plugin.manifest.id, animated: !reduceMotion)
+                                return true
+                            }
+                            .background {
+                                RightClickCapture {
+                                    shortcutErrorMessage = nil
+                                    editingFeatureID = plugin.manifest.id
+                                }
+                            }
                         }
-                        Spacer()
-                        Button {
-                            self.editingFeatureID = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(theme.text.weak.color)
-                                .frame(width: 30, height: 30)
-                                .background(theme.shortcut.fill.color, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("关闭快捷键设置")
-                    }
 
-                    SingleKeyRecorderView(
-                        title: "按下新的功能键",
-                        shortcut: featureStore.shortcut(for: editingFeatureID),
-                        errorMessage: shortcutErrorMessage,
-                        theme: theme
-                    ) { shortcut in
-                        shortcutErrorMessage = featureStore.updateShortcut(shortcut, for: editingFeatureID)
-                        if shortcutErrorMessage == nil {
-                            self.editingFeatureID = nil
+                        ForEach(featureStore.launcherCustomActionKeys, id: \.self) { key in
+                            if let action = featureStore.customAction(forLauncherKey: key) {
+                                CustomActionCardView(
+                                    key: key,
+                                    action: action,
+                                    theme: theme
+                                ) {
+                                    Task { await featureStore.performLauncherKey(key) }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 1)
+                    .background(FeatureGridScrollTarget(request: scrollRequest))
+                    .background {
+                        GeometryReader { geometry in
+                            Color.clear.preference(
+                                key: ThemedScrollContentMetricsPreferenceKey.self,
+                                value: ThemedScrollContentMetrics(
+                                    height: geometry.size.height,
+                                    minY: geometry.frame(in: .named("launcher-feature-grid-scroll")).minY
+                                )
+                            )
                         }
                     }
                 }
-                .padding(18)
-                .frame(width: 370)
-                .background(theme.card.fill.color.opacity(0.98), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .stroke(theme.card.hoverBorder.color.opacity(0.9), lineWidth: 1)
+                .coordinateSpace(name: "launcher-feature-grid-scroll")
+                .frame(width: gridWidth, height: viewportHeight)
+                .onPreferenceChange(ThemedScrollContentMetricsPreferenceKey.self) { content in
+                    let newMetrics = ThemedScrollMetrics(
+                        contentHeight: content.height,
+                        viewportHeight: viewportHeight,
+                        offset: max(0, -content.minY)
+                    )
+                    if scrollMetrics != newMetrics {
+                        scrollMetrics = newMetrics
+                    }
                 }
-                .shadow(color: theme.panel.shadow.color.color.opacity(0.7), radius: 28, y: 16)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("launcher.shortcut-editor")
-                .zIndex(11)
+
+                ThemedVerticalScrollBar(metrics: scrollMetrics, theme: theme) { offset in
+                    scrollRequest = .init(offset: offset)
+                }
+                    .frame(height: viewportHeight)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.trailing, 1)
+
+                if let editingFeatureID,
+                   let plugin = featureStore.visiblePlugins.first(where: { $0.manifest.id == editingFeatureID }) {
+                    theme.panel.tint.color.opacity(0.13)
+                        .contentShape(Rectangle())
+                        .onTapGesture { self.editingFeatureID = nil }
+                        .zIndex(10)
+
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("修改功能键位")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(theme.text.secondary.color)
+                                Text(plugin.manifest.name)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(theme.text.weak.color)
+                            }
+                            Spacer()
+                            Button {
+                                self.editingFeatureID = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(theme.text.weak.color)
+                                    .frame(width: 30, height: 30)
+                                    .background(theme.shortcut.fill.color, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("关闭快捷键设置")
+                        }
+
+                        SingleKeyRecorderView(
+                            title: "按下新的功能键",
+                            shortcut: featureStore.shortcut(for: editingFeatureID),
+                            errorMessage: shortcutErrorMessage,
+                            theme: theme
+                        ) { shortcut in
+                            shortcutErrorMessage = featureStore.updateShortcut(shortcut, for: editingFeatureID)
+                            if shortcutErrorMessage == nil {
+                                self.editingFeatureID = nil
+                            }
+                        }
+                    }
+                    .padding(18)
+                    .frame(width: 370)
+                    .background(theme.card.fill.color.opacity(0.98), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .stroke(theme.card.hoverBorder.color.opacity(0.9), lineWidth: 1)
+                    }
+                    .shadow(color: theme.panel.shadow.color.color.opacity(0.7), radius: 28, y: 16)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("launcher.shortcut-editor")
+                    .zIndex(11)
+                }
             }
+            .frame(width: min(availableWidth, gridWidth + 24), height: viewportHeight)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: editingFeatureID)
+            HStack(spacing: 5) {
+                Text("共 \(itemCount) 项")
+                if scrollMetrics.isScrollable && scrollMetrics.offset < scrollMetrics.maximumOffset - 1 {
+                    Image(systemName: "chevron.down")
+                    Text("向下滚动查看更多")
+                }
+            }
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(theme.text.secondary.color)
+            .accessibilityElement(children: .combine)
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: editingFeatureID)
     }
 }
 
@@ -365,19 +464,19 @@ struct FeatureKeyboardView: View {
         return VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 10) {
                 Text(key.uppercased())
-                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                    .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(theme.accent.color)
                     .frame(width: 34, height: 34)
                     .background(theme.card.selectedFill.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text("设置键位")
-                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(theme.text.primary.color)
                     Text(currentCustomAction.map { "当前：\($0.displayTitle)" }
                         ?? currentPlugin.map { "当前：\($0.manifest.name)" }
                         ?? "当前未分配功能")
-                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(theme.text.weak.color)
                 }
 
@@ -406,7 +505,7 @@ struct FeatureKeyboardView: View {
 
             if let editorErrorMessage {
                 Text(editorErrorMessage)
-                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                    .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(theme.text.failure.color)
             }
         }
@@ -441,7 +540,7 @@ struct FeatureKeyboardView: View {
                                 .foregroundStyle(theme.icon.neutral.color)
                                 .frame(width: 18)
                             Text(kind.title)
-                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(theme.text.secondary.color)
                             Spacer(minLength: 0)
                         }
@@ -478,10 +577,10 @@ struct FeatureKeyboardView: View {
                 Image(systemName: symbol)
                     .font(.system(size: 12, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .font(.system(size: 11.5, weight: .semibold))
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 10.5, weight: .bold))
             }
             .foregroundStyle(theme.text.secondary.color)
             .padding(.horizontal, 10)
@@ -501,7 +600,7 @@ struct FeatureKeyboardView: View {
                 editorErrorMessage = nil
             } label: {
                 Label("返回自定义类型", systemImage: "chevron.left")
-                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(theme.text.weak.color)
             }
             .buttonStyle(.plain)
@@ -525,27 +624,27 @@ struct FeatureKeyboardView: View {
                 editorErrorMessage = nil
             } label: {
                 Label("返回", systemImage: "chevron.left")
-                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(theme.text.weak.color)
             }
             .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 5) {
                 Text("显示名称")
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(theme.text.weak.color)
                 TextField(kind.title, text: $customActionTitle)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(theme.text.primary.color)
                     .padding(.horizontal, 10)
                     .frame(height: 34)
-                    .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(actionTargetLabel(for: kind))
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(theme.text.weak.color)
                 if kind == .shellScript {
                     TextEditor(text: $customActionTarget)
@@ -554,15 +653,15 @@ struct FeatureKeyboardView: View {
                         .scrollContentBackground(.hidden)
                         .padding(7)
                         .frame(height: 68)
-                        .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 } else {
                     TextField(actionTargetPlaceholder(for: kind), text: $customActionTarget)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(theme.text.primary.color)
                         .padding(.horizontal, 10)
                         .frame(height: 34)
-                        .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }
 
@@ -658,13 +757,13 @@ struct FeatureKeyboardView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(isSelected ? theme.accent.color : theme.icon.neutral.color)
                 Text(plugin.manifest.name)
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(theme.text.secondary.color)
                     .lineLimit(1)
                 Spacer(minLength: 2)
                 if isSelected {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 10.5, weight: .bold))
                         .foregroundStyle(theme.accent.color)
                 }
             }
@@ -672,10 +771,10 @@ struct FeatureKeyboardView: View {
             .frame(maxWidth: .infinity, minHeight: 32)
             .background(
                 isSelected ? theme.card.selectedFill.color : theme.shortcut.fill.color,
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
             .overlay {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .stroke(isSelected ? theme.accent.color.opacity(0.34) : theme.shortcut.border.color, lineWidth: 1)
             }
         }
@@ -726,13 +825,13 @@ private struct CompactEditorButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 11, weight: .semibold, design: .rounded))
+            .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(isPrimary ? Color.white : theme.text.secondary.color)
             .padding(.horizontal, 12)
             .frame(height: 30)
             .background(
                 isPrimary ? theme.accent.color : theme.shortcut.fill.color,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
             .opacity(configuration.isPressed ? 0.78 : 1)
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
@@ -751,12 +850,7 @@ private struct CustomActionKeyView: View {
     var body: some View {
         Button(action: perform) {
             ZStack {
-                RoundedRectangle(cornerRadius: LauncherKeyboardMetrics.cornerRadius, style: .continuous)
-                    .fill((isHovered ? theme.card.hoverFill : theme.card.selectedFill).color)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: LauncherKeyboardMetrics.cornerRadius, style: .continuous)
-                            .stroke((isHovered ? theme.card.hoverBorder : theme.card.border).color, lineWidth: 1)
-                    }
+                keySurface
 
                 VStack(spacing: 3) {
                     customActionIcon
@@ -764,7 +858,7 @@ private struct CustomActionKeyView: View {
                         .accessibilityHidden(true)
 
                     Text(action.displayTitle)
-                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(theme.text.primary.color)
                         .multilineTextAlignment(.center)
                         .lineLimit(1)
@@ -773,14 +867,7 @@ private struct CustomActionKeyView: View {
                 .padding(.horizontal, 7)
                 .offset(y: -2)
 
-                Text(key.uppercased())
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .foregroundStyle(theme.shortcut.text.color)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 3)
-                    .background(theme.shortcut.fill.color.opacity(0.92), in: Capsule())
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                    .padding(6)
+                keyBadge
             }
             .frame(width: LauncherKeyboardMetrics.keySize, height: LauncherKeyboardMetrics.keySize)
             .overlay {
@@ -799,6 +886,50 @@ private struct CustomActionKeyView: View {
         .help("\(action.displayTitle)  \(key.uppercased())")
         .accessibilityLabel("\(action.displayTitle)，键位 \(key.uppercased())，右键可修改")
         .accessibilityIdentifier("launcher.custom-key.\(key.lowercased())")
+    }
+
+    private var keySurface: some View {
+        RoundedRectangle(cornerRadius: LauncherKeyboardMetrics.cornerRadius, style: .continuous)
+            .fill((isHovered ? theme.card.hoverFill : theme.card.fill).color.opacity(isHovered ? 1 : 0.88))
+            .overlay {
+                RoundedRectangle(cornerRadius: LauncherKeyboardMetrics.cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                theme.panel.highlight.color.opacity(isHovered ? 1 : 0.55),
+                                Color.clear
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: LauncherKeyboardMetrics.cornerRadius, style: .continuous)
+                    .stroke((isHovered ? theme.card.hoverBorder : theme.card.border).color, lineWidth: 1)
+            }
+            .shadow(
+                color: (isHovered ? theme.card.hoverShadow : theme.card.shadow).color.color,
+                radius: (isHovered ? theme.card.hoverShadow : theme.card.shadow).radius,
+                x: (isHovered ? theme.card.hoverShadow : theme.card.shadow).x,
+                y: (isHovered ? theme.card.hoverShadow : theme.card.shadow).y
+            )
+    }
+
+    private var keyBadge: some View {
+        Text(key.uppercased())
+            .font(.system(size: 10.5, weight: .bold))
+            .foregroundStyle(theme.shortcut.text.color.opacity(0.92))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2.5)
+            .background(theme.shortcut.fill.color.opacity(0.88), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(theme.shortcut.border.color, lineWidth: 0.8)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .padding(6)
     }
 
     @ViewBuilder
@@ -838,11 +969,13 @@ private struct FeatureKeyView: View {
                         pluginID: plugin.manifest.id,
                         fallbackSymbolName: plugin.manifest.symbolName,
                         size: 30,
-                        fallbackColor: theme.icon.primary.color
+                        fallbackColor: theme.icon.primary.color,
+                        neutralColor: theme.icon.neutral.color,
+                        tileColor: theme.card.fill.color
                     )
 
                     Text(plugin.manifest.name)
-                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(theme.text.primary.color)
                         .multilineTextAlignment(.center)
                         .lineLimit(1)
@@ -852,14 +985,7 @@ private struct FeatureKeyView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .offset(y: -2)
 
-                Text(key.uppercased())
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .foregroundStyle(theme.shortcut.text.color)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 3)
-                    .background(theme.shortcut.fill.color.opacity(0.92), in: Capsule())
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                    .padding(6)
+                keyBadge
 
                 if stateIndicator != nil {
                     Circle()
@@ -890,11 +1016,46 @@ private struct FeatureKeyView: View {
 
     private var keySurface: some View {
         RoundedRectangle(cornerRadius: LauncherKeyboardMetrics.cornerRadius, style: .continuous)
-            .fill((isHovered ? theme.card.hoverFill : theme.card.selectedFill).color)
+            .fill((isHovered ? theme.card.hoverFill : theme.card.fill).color.opacity(isHovered ? 1 : 0.88))
+            .overlay {
+                RoundedRectangle(cornerRadius: LauncherKeyboardMetrics.cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                theme.panel.highlight.color.opacity(isHovered ? 1 : 0.55),
+                                Color.clear
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: LauncherKeyboardMetrics.cornerRadius, style: .continuous)
                     .stroke((isHovered ? theme.card.hoverBorder : theme.card.border).color, lineWidth: 1)
             )
+            .shadow(
+                color: (isHovered ? theme.card.hoverShadow : theme.card.shadow).color.color,
+                radius: (isHovered ? theme.card.hoverShadow : theme.card.shadow).radius,
+                x: (isHovered ? theme.card.hoverShadow : theme.card.shadow).x,
+                y: (isHovered ? theme.card.hoverShadow : theme.card.shadow).y
+            )
+    }
+
+    private var keyBadge: some View {
+        Text(key.uppercased())
+            .font(.system(size: 10.5, weight: .bold))
+            .foregroundStyle(theme.shortcut.text.color.opacity(0.92))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2.5)
+            .background(theme.shortcut.fill.color.opacity(0.88), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(theme.shortcut.border.color, lineWidth: 0.8)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .padding(6)
     }
 
     private var stateIndicator: Color? {
@@ -916,14 +1077,16 @@ private struct EmptyKeyView: View {
 
     var body: some View {
         Text(key.uppercased())
-            .font(.system(size: 15, weight: .semibold, design: .rounded))
-            .foregroundStyle(theme.shortcut.text.color.opacity(0.66))
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(theme.shortcut.text.color.opacity(0.32))
             .frame(width: LauncherKeyboardMetrics.keySize, height: LauncherKeyboardMetrics.keySize)
             .background {
                 keyShape
-                    .fill(theme.card.fill.color.opacity(0.72))
+                    .fill(theme.card.fill.color.opacity(0.38))
             }
-            .overlay(keyShape.stroke(theme.card.border.color.opacity(0.72), lineWidth: 1))
+            .overlay(
+                keyShape.strokeBorder(theme.card.border.color.opacity(0.46), lineWidth: 1)
+            )
             .overlay {
                 GeometryReader { proxy in
                     RightClickCapture { localPoint in
@@ -940,6 +1103,7 @@ private struct EmptyKeyView: View {
         RoundedRectangle(cornerRadius: LauncherKeyboardMetrics.cornerRadius, style: .continuous)
     }
 }
+
 
 private enum LauncherKeyboardMetrics {
     static let keySize: CGFloat = 68
@@ -1116,10 +1280,10 @@ struct LauncherLayoutSwitcher: View {
     }
 
     private var switcherShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: 11, style: .continuous)
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
     }
 
     private var layoutButtonShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: 8, style: .continuous)
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
     }
 }

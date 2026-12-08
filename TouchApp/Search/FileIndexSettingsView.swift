@@ -19,39 +19,27 @@ struct FileIndexSettingsView: View {
                 subtitle: "管理本机文件索引范围与诊断状态",
                 theme: theme
             )
+            .task {
+                await environment.prepareFileIndex()
+            }
 
             SettingsCard(theme: theme) {
-                VStack(spacing: 12) {
-                    SettingsValueRow("索引状态", value: diagnostics.status.label, theme: theme)
-                        .accessibilityIdentifier("search.index-status")
-                    SettingsDivider(theme: theme)
-                    SettingsValueRow("已扫描项目", value: diagnostics.fileCount.formatted(), theme: theme)
-                    if let indexingProcessedItemCount = diagnostics.indexingProcessedItemCount {
-                        SettingsDivider(theme: theme)
-                        SettingsValueRow("本次已处理", value: indexingProcessedItemCount.formatted(), theme: theme)
-                    }
-                    SettingsDivider(theme: theme)
-                    SettingsValueRow(
-                        "数据库大小",
-                        value: ByteCountFormatter.string(fromByteCount: diagnostics.databaseSize, countStyle: .file),
-                        theme: theme
-                    )
-                    SettingsDivider(theme: theme)
-                    SettingsValueRow("最后更新", value: lastUpdatedText, theme: theme)
-
-                    if case let .unavailable(message) = diagnostics.status {
-                        HStack(spacing: 7) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                            Text(message)
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(statusColor)
+                            .frame(width: 8, height: 8)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(diagnostics.status.label)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(theme.text.primary.color)
+                                .accessibilityIdentifier("search.index-status")
+                            Text("最后更新 \(lastUpdatedText)")
+                                .font(.system(size: 11.5))
+                                .monospacedDigit()
+                                .foregroundStyle(theme.text.secondary.color)
                         }
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    SettingsDivider(theme: theme)
-                    HStack {
-                        Spacer()
+                        Spacer(minLength: 12)
                         SettingsActionButton(
                             "重建索引",
                             symbol: "arrow.clockwise",
@@ -62,6 +50,32 @@ struct FileIndexSettingsView: View {
                         }
                         .disabled(diagnostics.status == .rebuilding)
                         .accessibilityIdentifier("search.rebuild-index")
+                    }
+
+                    HStack(spacing: 10) {
+                        statTile(title: "可搜索项目", value: diagnostics.fileCount.formatted())
+                        statTile(
+                            title: "数据库大小",
+                            value: ByteCountFormatter.string(fromByteCount: diagnostics.databaseSize, countStyle: .file)
+                        )
+                        if let processed = diagnostics.indexingProcessedItemCount {
+                            statTile(title: "本次已处理", value: processed.formatted())
+                        }
+                    }
+
+                    if let root = diagnostics.indexingRootName {
+                        Text("正在扫描：\(root) · 已完成 \(diagnostics.indexingCompletedRoots ?? 0)/\(diagnostics.indexingTotalRoots ?? 0) 个目录")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(theme.text.secondary.color)
+                    }
+                    if case let .unavailable(message) = diagnostics.status {
+                        HStack(spacing: 7) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                            Text(message)
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.text.failure.color)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
@@ -76,8 +90,9 @@ struct FileIndexSettingsView: View {
                     if !diagnostics.roots.isEmpty {
                         ForEach(Array(diagnostics.roots.enumerated()), id: \.offset) { index, _ in
                             HStack(spacing: 10) {
-                                Image(systemName: "folder.fill")
-                                    .foregroundStyle(theme.accent.color)
+                                Image(systemName: "folder")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(theme.icon.neutral.color)
                                 Text(diagnostics.rootNames[index])
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(theme.text.primary.color)
@@ -141,6 +156,36 @@ struct FileIndexSettingsView: View {
                 }
             }
         }
+    }
+
+    private var statusColor: Color {
+        switch diagnostics.status {
+        case .ready: theme.text.success.color
+        case .indexing, .rebuilding, .waiting: theme.text.permission.color
+        case .unavailable: theme.text.failure.color
+        }
+    }
+
+    private func statTile(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(value)
+                .font(.system(size: 20, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(theme.text.primary.color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(theme.text.secondary.color)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(theme.shortcut.border.color, lineWidth: 1)
+        )
     }
 
     private var lastUpdatedText: String {

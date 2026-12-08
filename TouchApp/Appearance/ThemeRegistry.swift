@@ -5,12 +5,7 @@ struct ThemeRegistry {
 
     private let definitions: [TouchTheme: ThemeDefinition]
 
-    init(definitions: [ThemeDefinition] = [
-        DefaultGlassTheme.definition,
-        NightTheme.definition,
-        GraphiteTheme.definition,
-        DayTheme.definition
-    ]) {
+    init(definitions: [ThemeDefinition] = PaletteThemes.all) {
         self.definitions = Dictionary(uniqueKeysWithValues: definitions.map { ($0.id, $0) })
     }
 
@@ -19,6 +14,6 @@ struct ThemeRegistry {
     }
 
     func definition(for theme: TouchTheme) -> ThemeDefinition {
-        definitions[theme] ?? DefaultGlassTheme.definition
+        definitions[theme] ?? PaletteThemes.definition(for: .default)
     }
 }

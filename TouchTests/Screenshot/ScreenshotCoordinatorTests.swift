@@ -6,6 +6,63 @@ import XCTest
 
 @MainActor
 final class ScreenshotCoordinatorTests: XCTestCase {
+    func testAlreadyCancelledRequestNeverShowsPreparation() async {
+        let preparation = PreparationPresenterStub()
+        let coordinator = makeCoordinator(capture: CaptureStub {}, preparation: preparation)
+        let task = Task { try await coordinator.route(.captureDefaultMode) }
+        task.cancel()
+        _ = try? await task.value
+        XCTAssertEqual(preparation.showCount, 0)
+        XCTAssertFalse(coordinator.isCaptureActive)
+    }
+
+    func testPreparationStaysVisibleThroughDecodingAndClosesBeforeSelection() async throws {
+        let preparation = PreparationPresenterStub()
+        let selection = PreparingSelectionStub()
+        selection.onPrepare = { XCTAssertTrue(preparation.isVisible) }
+        selection.onSelect = { XCTAssertFalse(preparation.isVisible) }
+        let coordinator = makeCoordinator(capture: CaptureStub {}, preparation: preparation, selection: selection)
+        _ = try await coordinator.route(.captureDefaultMode)
+        XCTAssertEqual(preparation.showCount, 1)
+        XCTAssertFalse(preparation.isVisible)
+        XCTAssertEqual(selection.selectCount, 1)
+    }
+
+    func testCancellingPreparationCannotPresentSelectionLater() async throws {
+        let preparation = PreparationPresenterStub()
+        let selection = PreparingSelectionStub()
+        let gate = CaptureGate()
+        selection.onPrepare = { try await gate.wait() }
+        let coordinator = makeCoordinator(capture: CaptureStub {}, preparation: preparation, selection: selection)
+        let task = Task { try await coordinator.route(.captureDefaultMode) }
+        await gate.waitUntilStarted()
+        preparation.onCancel?()
+        _ = try await task.value
+        XCTAssertEqual(selection.selectCount, 0)
+        XCTAssertFalse(preparation.isVisible)
+        XCTAssertFalse(coordinator.isCaptureActive)
+    }
+
+    func testInteractiveCaptureReusesFrozenContentAndCleansTemporaryFrame() async throws {
+        let frozen = makeArtifact(relativePath: "Frozen/frozen.png")
+        let content = ScreenshotSelectionContent(displays: frozen.displays, windows: [], frozenArtifacts: [frozen])
+        let capture = CaptureStub(content: content)
+        let coordinator = makeCoordinator(capture: capture)
+        _ = try await coordinator.route(.captureDefaultMode)
+        XCTAssertEqual(capture.lastRequest?.frozenContent, content)
+        XCTAssertEqual(capture.deletedArtifacts, [frozen])
+    }
+
+    func testCancelledSelectionCleansFrozenContentWithoutFinalCapture() async throws {
+        let frozen = makeArtifact(relativePath: "Frozen/cancelled.png")
+        let content = ScreenshotSelectionContent(displays: frozen.displays, windows: [], frozenArtifacts: [frozen])
+        let capture = CaptureStub(content: content)
+        let coordinator = makeCoordinator(capture: capture, selection: SelectionStub(target: nil))
+        _ = try await coordinator.route(.captureDefaultMode)
+        XCTAssertEqual(capture.captureCount, 0)
+        XCTAssertEqual(capture.deletedArtifacts, [frozen])
+    }
+
     func testSuccessfulCaptureHidesLauncherBeforeFallbackAndDoesNotStealFocusAfterward() async throws {
         let events = EventRecorder()
         let launcher = LauncherStub(isVisible: true, events: events)
@@ -23,6 +80,21 @@ final class ScreenshotCoordinatorTests: XCTestCase {
         XCTAssertEqual(result, .completed)
         XCTAssertEqual(events.values(), ["hide"])
         XCTAssertFalse(launcher.isLauncherVisible)
+    }
+
+    func testDefaultCaptureFreezesExternalDisplayBeforeStartingAsyncSelection() async throws {
+        var factoryDisplayID: UInt32?
+        let coordinator = makeCoordinator(
+            capture: CaptureStub {},
+            onSelectionFactory: { factoryDisplayID = $0 }
+        )
+
+        let result = try await TouchScreenPlacement.$hotKeyDisplayID.withValue(2) {
+            try await coordinator.route(.captureDefaultMode)
+        }
+
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(factoryDisplayID, 2)
     }
 
     func testFailureAndCancellationLeaveLauncherHidden() async {
@@ -167,6 +239,21 @@ final class ScreenshotCoordinatorTests: XCTestCase {
         XCTAssertEqual(gifCapture.captureCount, 0)
     }
 
+    func testNoHUDSpaceOffersReselectInsteadOfPermissionSetup() async throws {
+        let router = CaptureExtensionRouterStub()
+        router.error = ScreenshotCoordinatorError.noCaptureControlsSpace
+        let feedback = TranslationFeedbackPresenterStub()
+        let coordinator = makeCoordinator(
+            capture: CaptureStub(),
+            extensionRouter: router,
+            selection: SelectionStub(completionAction: .scrollingCapture),
+            captureFeedbackPresenter: feedback
+        )
+        let result = try await coordinator.route(.captureDefaultMode)
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(feedback.messages, ["选区外没有控制栏空间，请缩小选区或连接另一块显示器后重新截图。"])
+    }
+
     func testSelectionAnnotationsAreForwardedToCaptureRequest() async throws {
         let annotation = ScreenshotAnnotation(
             kind: .arrow,
@@ -256,11 +343,29 @@ final class ScreenshotCoordinatorTests: XCTestCase {
         XCTAssertEqual(clipboard.artifacts, [artifact])
     }
 
-    func testDefaultPostCaptureActionCopiesAndShowsThumbnailWithConfiguredTimeout() async throws {
+    func testDefaultPostCaptureActionCopiesWithoutShowingThumbnail() async throws {
+        let artifact = makeArtifact(relativePath: "Captures/default-without-thumbnail.png")
+        let clipboard = ClipboardWriterStub()
+        let thumbnail = FloatingThumbnailPresenterStub()
+        let configuration = ScreenshotFeatureConfiguration()
+        let coordinator = makeCoordinator(
+            capture: CaptureStub(artifact: artifact),
+            clipboardWriter: clipboard,
+            floatingThumbnailPresenter: thumbnail,
+            configuration: configuration
+        )
+
+        _ = try await coordinator.route(.captureDefaultMode)
+
+        XCTAssertEqual(clipboard.artifacts, [artifact])
+        XCTAssertTrue(thumbnail.artifacts.isEmpty)
+    }
+
+    func testConfiguredPostCaptureActionShowsThumbnailWithConfiguredTimeout() async throws {
         let artifact = makeArtifact(relativePath: "Captures/default-thumbnail.png")
         let clipboard = ClipboardWriterStub()
         let thumbnail = FloatingThumbnailPresenterStub()
-        let configuration = ScreenshotFeatureConfiguration(thumbnailTimeout: .seconds(10))
+        let configuration = ScreenshotFeatureConfiguration(showsFloatingThumbnail: true, thumbnailTimeout: .seconds(10))
         let coordinator = makeCoordinator(
             capture: CaptureStub(artifact: artifact),
             clipboardWriter: clipboard,
@@ -296,7 +401,7 @@ final class ScreenshotCoordinatorTests: XCTestCase {
             pinPresenter: pin,
             annotationPresenter: annotation,
             floatingThumbnailPresenter: thumbnail,
-            configuration: .init(saveLocation: .desktop)
+            configuration: .init(saveLocation: .desktop, namingTemplate: "thumbnail-actions", showsFloatingThumbnail: true)
         )
 
         _ = try await coordinator.route(.captureDefaultMode)
@@ -322,6 +427,67 @@ final class ScreenshotCoordinatorTests: XCTestCase {
         XCTAssertEqual(capture.deletedArtifacts, [artifact])
     }
 
+    func testExplicitSaveUsesChosenPathAndOriginalArtifact() async throws {
+        var artifact = makeArtifact(relativePath: "Captures/original.png")
+        artifact.thumbnailRelativePath = "Thumbnails/preview.png"
+        let capture = CaptureStub(artifact: artifact)
+        let destination = URL(fileURLWithPath: "/tmp/chosen-screenshot-folder/original.png")
+        var offeredURLs: [URL] = []
+        let coordinator = makeCoordinator(
+            capture: capture,
+            selection: SelectionStub(completionAction: .save),
+            saveDestinationProvider: { suggestedURL, contentType in
+                offeredURLs.append(suggestedURL)
+                XCTAssertEqual(contentType, "public.png")
+                return destination
+            }
+        )
+
+        _ = try await coordinator.route(.captureDefaultMode)
+
+        XCTAssertEqual(offeredURLs.count, 1)
+        XCTAssertEqual(offeredURLs.first?.lastPathComponent, ScreenshotFeatureConfiguration().suggestedFileName(fileExtension: "png", at: artifact.createdAt))
+        XCTAssertEqual(capture.exportDestinations, [destination])
+        XCTAssertEqual(capture.exportedArtifacts, [artifact])
+        XCTAssertEqual(capture.exportedArtifacts.first?.pixelSize, .init(width: 600, height: 400))
+    }
+
+    func testCancellingExplicitSaveDoesNotExportToDefaultDirectory() async throws {
+        let artifact = makeArtifact(relativePath: "Captures/cancel-save.png")
+        let capture = CaptureStub(artifact: artifact)
+        var chooserCount = 0
+        let coordinator = makeCoordinator(
+            capture: capture,
+            selection: SelectionStub(completionAction: .save),
+            saveDestinationProvider: { _, _ in
+                chooserCount += 1
+                return nil
+            }
+        )
+
+        let result = try await coordinator.route(.captureDefaultMode)
+
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(chooserCount, 1)
+        XCTAssertTrue(capture.exportedArtifacts.isEmpty)
+        XCTAssertTrue(capture.exportDestinations.isEmpty)
+    }
+
+    func testHistorySaveAlsoUsesChosenPath() async throws {
+        let artifact = makeArtifact(relativePath: "Captures/history-original.png")
+        let capture = CaptureStub(artifact: artifact)
+        let destination = URL(fileURLWithPath: "/tmp/chosen-history-folder/history-original.png")
+        let coordinator = makeCoordinator(
+            capture: capture,
+            saveDestinationProvider: { _, _ in destination }
+        )
+
+        try await coordinator.recentScreenshotActions().save?(artifact)
+
+        XCTAssertEqual(capture.exportedArtifacts, [artifact])
+        XCTAssertEqual(capture.exportDestinations, [destination])
+    }
+
     func testSaveOnlyPostCaptureActionDoesNotCopyOrShowThumbnail() async throws {
         let artifact = makeArtifact(relativePath: "Captures/save-only.png")
         let capture = CaptureStub(artifact: artifact)
@@ -331,7 +497,11 @@ final class ScreenshotCoordinatorTests: XCTestCase {
             capture: capture,
             clipboardWriter: clipboard,
             floatingThumbnailPresenter: thumbnail,
-            configuration: .init(afterCaptureAction: .saveOnly)
+            configuration: .init(afterCaptureAction: .saveOnly),
+            saveDestinationProvider: { _, _ in
+                XCTFail("设置中明确选择的自动保存不应弹出手动保存窗口")
+                return nil
+            }
         )
 
         _ = try await coordinator.route(.captureDefaultMode)
@@ -339,7 +509,7 @@ final class ScreenshotCoordinatorTests: XCTestCase {
         XCTAssertTrue(clipboard.artifacts.isEmpty)
         XCTAssertTrue(thumbnail.artifacts.isEmpty)
         XCTAssertEqual(capture.exportedArtifacts, [artifact])
-        XCTAssertEqual(capture.exportDestinations.last?.lastPathComponent, "save-only.png")
+        XCTAssertEqual(capture.exportDestinations.last?.lastPathComponent, ScreenshotFeatureConfiguration().suggestedFileName(fileExtension: "png", at: artifact.createdAt))
     }
 
     func testCopyAndSaveOrDisabledFloatingThumbnailCopiesWithoutShowingThumbnail() async throws {
@@ -1017,14 +1187,18 @@ final class ScreenshotCoordinatorTests: XCTestCase {
         annotationPresenter: any ScreenshotArtifactAnnotationPresenting = AnnotationPresenterStub(),
         floatingThumbnailPresenter: any ScreenshotFloatingThumbnailPresenting = FloatingThumbnailPresenterStub(),
         countdownPresenter: any ScreenshotCaptureCountdownPresenting = CountdownPresenterStub(),
+        preparation: PreparationPresenterStub = PreparationPresenterStub(),
         extensionRouter: any ScreenshotCaptureExtensionRouting = PendingScreenshotCaptureExtensionRouter(),
         selection: any ScreenshotSelectionPresenting = SelectionStub(),
         workspaceSelection: any ScreenshotSelectionPresenting = SelectionStub(),
         workspacePreviewLoader: @escaping ScreenshotCoordinator.WorkspacePreviewLoader = { _ in nil },
         colorPicker: any ScreenshotColorPickerPresenting = ColorPickerStub(color: nil),
         configuration: ScreenshotFeatureConfiguration = .init(),
+        saveDestinationProvider: @escaping ScreenshotCoordinator.SaveDestinationProvider = { suggestedURL, _ in suggestedURL },
         translationRequestHandler: @escaping ScreenshotCoordinator.TranslationRequestHandler = { _ in },
         translationFeedbackPresenter: any ScreenshotTranslationFeedbackPresenting = TranslationFeedbackPresenterStub(),
+        captureFeedbackPresenter: any ScreenshotTranslationFeedbackPresenting = TranslationFeedbackPresenterStub(),
+        onSelectionFactory: @escaping @MainActor (UInt32?) -> Void = { _ in },
         invalidateService: @escaping @Sendable () async -> Void = {},
         registerShortcuts: @escaping @MainActor @Sendable () -> Void = {},
         unregisterShortcuts: @escaping @MainActor @Sendable () -> Void = {}
@@ -1041,13 +1215,19 @@ final class ScreenshotCoordinatorTests: XCTestCase {
             floatingThumbnailPresenter: floatingThumbnailPresenter,
             countdownPresenter: countdownPresenter,
             extensionRouter: extensionRouter,
-            selectionFactory: { selection },
-            workspaceSelectionFactory: { workspaceSelection },
+            selectionFactory: { preferredDisplayID in
+                onSelectionFactory(preferredDisplayID)
+                return selection
+            },
+            workspaceSelectionFactory: { _ in workspaceSelection },
+            preparationFactory: { preparation },
             workspacePreviewLoader: workspacePreviewLoader,
             colorPickerFactory: { colorPicker },
             configurationProvider: { configuration },
+            saveDestinationProvider: saveDestinationProvider,
             translationRequestHandler: translationRequestHandler,
             translationFeedbackPresenter: translationFeedbackPresenter,
+            captureFeedbackPresenter: captureFeedbackPresenter,
             invalidateService: invalidateService,
             registerShortcuts: registerShortcuts,
             unregisterShortcuts: unregisterShortcuts
@@ -1068,6 +1248,219 @@ final class ScreenshotCoordinatorTests: XCTestCase {
             sha256: "test-sha",
             displays: []
         )
+    }
+
+
+    /// 滚动截图 / GIF 的控制面板不能压在选区上：面板压住的那块区域里，
+    /// 滚轮会被面板吃掉，目标应用收不到滚动，表现为「滚不动」。
+    func testCaptureExtensionControlsStayOutsideSelectionRegion() throws {
+        let visible = CGRect(x: 0, y: 0, width: 1512, height: 900)
+        let size = CGSize(width: 184, height: 326)
+
+        // 常规选区：优先放在右侧。
+        let region = CGRect(x: 200, y: 200, width: 600, height: 500)
+        let rightOrigin = try XCTUnwrap(CaptureExtensionControlsPlacement.origin(for: region, size: size, visible: visible))
+        XCTAssertFalse(CGRect(origin: rightOrigin, size: size).intersects(region))
+
+        // 选区贴右侧：必须换到左侧或上下，不能压住选区。
+        let rightRegion = CGRect(x: 1000, y: 150, width: 500, height: 600)
+        let shifted = try XCTUnwrap(CaptureExtensionControlsPlacement.origin(for: rightRegion, size: size, visible: visible))
+        XCTAssertFalse(CGRect(origin: shifted, size: size).intersects(rightRegion))
+
+        // 无空间不能退回覆盖选区的角落。
+        XCTAssertNil(CaptureExtensionControlsPlacement.origin(for: visible, size: size, visible: visible))
+    }
+
+    /// 隐藏态必须触发激活：只判 isActive 会漏掉「已隐藏但仍被判为活跃」的组合，
+    /// 遮罩排在前面却不绘制，直到用户点 Dock 图标才出现。
+    @MainActor
+    func testCapturePresentationNeedsActivationWhenHidden() {
+        XCTAssertTrue(CapturePresentationPolicy.needsActivation(
+            isApplicationActive: true,
+            isApplicationHidden: true
+        ))
+        XCTAssertTrue(CapturePresentationPolicy.needsActivation(
+            isApplicationActive: false,
+            isApplicationHidden: false
+        ))
+        XCTAssertFalse(CapturePresentationPolicy.needsActivation(
+            isApplicationActive: true,
+            isApplicationHidden: false
+        ))
+    }
+
+    /// 滚动截图与普通截图共用保存位置语义：解析结果必须指向系统目录，且同名文件不覆盖。
+    func testSaveDestinationResolvesSystemDirectories() throws {
+        let downloads = try ScreenshotSaveDestination.resolve(.downloads)
+        XCTAssertEqual(
+            downloads.directory.standardizedFileURL,
+            try FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask, appropriateFor: nil, create: true).standardizedFileURL
+        )
+        // 旧配置的插件目录语义回退到下载目录。
+        XCTAssertEqual(
+            try ScreenshotSaveDestination.resolve(.pluginDirectory).directory.standardizedFileURL,
+            downloads.directory.standardizedFileURL
+        )
+        XCTAssertEqual(
+            try ScreenshotSaveDestination.resolve(.desktop).directory.standardizedFileURL,
+            try FileManager.default.url(for: .desktopDirectory, in: .userDomainMask, appropriateFor: nil, create: true).standardizedFileURL
+        )
+    }
+
+    func testSaveDestinationAvoidsOverwritingExistingFile() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("touch-save-destination-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // 目录为空时用原名。
+        XCTAssertEqual(
+            ScreenshotSaveDestination.nextAvailableURL(in: directory, fileName: "滚动截图.png").lastPathComponent,
+            "滚动截图.png"
+        )
+
+        try Data("x".utf8).write(to: directory.appendingPathComponent("滚动截图.png"))
+        XCTAssertEqual(
+            ScreenshotSaveDestination.nextAvailableURL(in: directory, fileName: "滚动截图.png").lastPathComponent,
+            "滚动截图 (1).png"
+        )
+
+        try Data("x".utf8).write(to: directory.appendingPathComponent("滚动截图 (1).png"))
+        XCTAssertEqual(
+            ScreenshotSaveDestination.nextAvailableURL(in: directory, fileName: "滚动截图.png").lastPathComponent,
+            "滚动截图 (2).png"
+        )
+    }
+
+    func testInterruptedHiddenSelectionOverlayAutomaticallyRecoversOnNextCapture() async throws {
+        let interruptedSelection = BlockingSelectionStub()
+        let recoveredSelection = SelectionStub()
+        var callIndex = 0
+        let capture = CaptureStub {}
+        let coordinator = ScreenshotCoordinator(
+            authorization: AuthorizationStub(status: .authorized),
+            captureService: capture,
+            clipboardWriter: ClipboardWriterStub(),
+            selectionFactory: { _ in
+                defer { callIndex += 1 }
+                return callIndex == 0 ? interruptedSelection : recoveredSelection
+            }
+        )
+
+        let firstTask = Task { try await coordinator.route(.captureDefaultMode) }
+        while !interruptedSelection.didStart {
+            await Task.yield()
+        }
+        // 模拟系统将遮罩窗口隐藏导致选区被中断但 continuation 未被调用的异常残留。
+        interruptedSelection.hasVisiblePanels = false
+
+        let secondResult = try await coordinator.route(.captureDefaultMode)
+        let firstResult = try await firstTask.value
+
+        XCTAssertEqual(secondResult, .completed)
+        XCTAssertEqual(firstResult, .completed)
+        XCTAssertGreaterThanOrEqual(interruptedSelection.cancelCount, 1)
+        XCTAssertEqual(recoveredSelection.selectCount, 1)
+        XCTAssertEqual(capture.captureCount, 1)
+    }
+
+    func testGlobalShortcutPreparationCancelsUncommittedSelectionAndAllowsImmediateRecapture() async throws {
+        let firstSelection = BlockingSelectionStub()
+        let secondSelection = SelectionStub()
+        var callIndex = 0
+        let capture = CaptureStub {}
+        let coordinator = ScreenshotCoordinator(
+            authorization: AuthorizationStub(status: .authorized),
+            captureService: capture,
+            clipboardWriter: ClipboardWriterStub(),
+            selectionFactory: { _ in
+                defer { callIndex += 1 }
+                return callIndex == 0 ? firstSelection : secondSelection
+            }
+        )
+
+        let firstTask = Task { try await coordinator.route(.captureDefaultMode) }
+        while !firstSelection.didStart {
+            await Task.yield()
+        }
+
+        coordinator.prepareForGlobalShortcut()
+        let secondResult = try await coordinator.route(.captureDefaultMode)
+        let firstResult = try await firstTask.value
+
+        XCTAssertEqual(secondResult, .completed)
+        XCTAssertEqual(firstResult, .completed)
+        XCTAssertGreaterThanOrEqual(firstSelection.cancelCount, 1)
+        XCTAssertEqual(secondSelection.selectCount, 1)
+        XCTAssertEqual(capture.captureCount, 1)
+    }
+
+    func testCancelledSelectionReleasesCaptureLockBeforeSlowTemporaryCleanupCompletes() async throws {
+        let frozen = makeArtifact(relativePath: "Frozen/slow-cleanup.tiff")
+        let content = ScreenshotSelectionContent(displays: frozen.displays, windows: [], frozenArtifacts: [frozen])
+        let deleteGate = CaptureGate()
+        let capture = SlowDeleteCaptureStub(content: content, deleteGate: deleteGate)
+        let cancelledSelection = SelectionStub(target: nil)
+        let freshSelection = SelectionStub()
+        var callIndex = 0
+        let coordinator = ScreenshotCoordinator(
+            authorization: AuthorizationStub(status: .authorized),
+            captureService: capture,
+            clipboardWriter: ClipboardWriterStub(),
+            selectionFactory: { _ in
+                defer { callIndex += 1 }
+                return callIndex == 0 ? cancelledSelection : freshSelection
+            }
+        )
+
+        let firstTask = Task { try await coordinator.route(.captureDefaultMode) }
+        await deleteGate.waitUntilStarted()
+
+        // 即使上一轮取消后的临时冻结帧删除仍在进行，再次触发截图也必须立即进入新一轮。
+        let secondTask = Task { try await coordinator.route(.captureDefaultMode) }
+        await deleteGate.release()
+
+        let firstResult = try await firstTask.value
+        let secondResult = try await secondTask.value
+        XCTAssertEqual(firstResult, .completed)
+        XCTAssertEqual(secondResult, .completed)
+        XCTAssertEqual(freshSelection.selectCount, 1)
+        XCTAssertEqual(capture.captureCount, 1)
+    }
+
+    func testSelectionOverlayPanelsDisableHidesOnDeactivateAndRightClickCancelsUncommittedSelection() async throws {
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let displayID = try XCTUnwrap(
+            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        )
+        let content = ScreenshotSelectionContent(
+            displays: [
+                .init(
+                    id: displayID,
+                    frame: .init(x: 0, y: 0, width: screen.frame.width, height: screen.frame.height),
+                    pixelSize: .init(width: screen.frame.width * 2, height: screen.frame.height * 2),
+                    scaleFactor: 2
+                )
+            ],
+            windows: []
+        )
+        let controller = SelectionOverlayController(preferredDisplayID: displayID)
+        let selectTask = Task { await controller.select(from: content) }
+        while !controller.hasVisiblePanels {
+            await Task.yield()
+        }
+
+        let overlayPanels = NSApp.windows.compactMap { $0 as? SelectionOverlayPanel }.filter(\.isVisible)
+        XCTAssertFalse(overlayPanels.isEmpty)
+        for panel in overlayPanels {
+            XCTAssertFalse(panel.hidesOnDeactivate)
+            XCTAssertFalse(panel.isMovableByWindowBackground)
+        }
+
+        controller.rightMouseDown(on: displayID, at: .init(x: 80, y: 80))
+        let result = await selectTask.value
+        XCTAssertNil(result)
+        XCTAssertFalse(controller.hasVisiblePanels)
     }
 }
 
@@ -1229,9 +1622,11 @@ private final class CaptureStub: ScreenshotCapturing, @unchecked Sendable {
 @MainActor
 private final class CaptureExtensionRouterStub: ScreenshotCaptureExtensionRouting {
     private(set) var requests: [ScreenshotCaptureExtensionRequest] = []
+    var error: (any Error)?
 
     func start(_ request: ScreenshotCaptureExtensionRequest) async throws -> FeatureActionResult {
         requests.append(request)
+        if let error { throw error }
         return .completed
     }
 
@@ -1431,6 +1826,7 @@ private final class SelectionStub: ScreenshotSelectionPresenting {
 
 @MainActor
 private final class BlockingSelectionStub: ScreenshotSelectionPresenting {
+    var hasVisiblePanels = true
     private var continuation: CheckedContinuation<ScreenshotSelectionResult?, Never>?
     private(set) var didStart = false
     private(set) var cancelCount = 0
@@ -1448,6 +1844,38 @@ private final class BlockingSelectionStub: ScreenshotSelectionPresenting {
         self.continuation = nil
         continuation?.resume(returning: nil)
     }
+}
+
+private final class SlowDeleteCaptureStub: ScreenshotCapturing, @unchecked Sendable {
+    private let lock = NSLock()
+    private let content: ScreenshotSelectionContent
+    private let deleteGate: CaptureGate
+    private var storedCaptureCount = 0
+
+    init(content: ScreenshotSelectionContent, deleteGate: CaptureGate) {
+        self.content = content
+        self.deleteGate = deleteGate
+    }
+
+    var captureCount: Int { lock.withLock { storedCaptureCount } }
+
+    func freezeSelectionContent() async throws -> ScreenshotSelectionContent {
+        content
+    }
+
+    func availableSelectionContent() async throws -> ScreenshotSelectionContent {
+        content
+    }
+
+    func capture(_ request: ScreenshotCaptureRequest) async throws {
+        lock.withLock { storedCaptureCount += 1 }
+    }
+
+    func deleteArtifact(_ artifact: ScreenshotArtifact) async throws {
+        try await deleteGate.wait()
+    }
+
+    func capturePrimaryDisplay() async throws {}
 }
 
 @MainActor
@@ -1535,4 +1963,128 @@ private final class ShortcutControllerStub {
 
     func registerAll() { registerCount += 1 }
     func unregisterAll() { unregisterCount += 1 }
+}
+
+// MARK: Review fixes tests
+@MainActor
+final class CaptureExtensionOutputTests: XCTestCase {
+    func testFullScreenHUDUsesOtherDisplayOrReportsNoSpace() throws {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let size = CGSize(width: 210, height: 326)
+        XCTAssertNil(CaptureExtensionControlsPlacement.layout(for: screen, fullSize: size, visibleFrames: [screen]))
+        let other = CGRect(x: 1440, y: -200, width: 1920, height: 1080)
+        let result = try XCTUnwrap(CaptureExtensionControlsPlacement.layout(for: screen, fullSize: size, visibleFrames: [screen, other]))
+        XCTAssertFalse(result.frame.intersects(screen))
+        XCTAssertTrue(other.contains(result.frame))
+    }
+
+    func testHUDCanUseCompactStripBelowLargeSelection() throws {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let target = CGRect(x: 0, y: 100, width: 1440, height: 800)
+        let result = try XCTUnwrap(CaptureExtensionControlsPlacement.layout(for: target, fullSize: CGSize(width: 210, height: 326), visibleFrames: [screen]))
+        XCTAssertTrue(result.isCompact)
+        XCTAssertFalse(result.frame.intersects(target))
+    }
+
+    func testCancelSaveCopiesWithoutCreatingFileOrHistory() async throws {
+        var events: [String] = []
+        let finalizer = CaptureExtensionOutputFinalizer(
+            export: { _, _ in events.append("export") }, register: { _, _ in events.append("history") }, remove: { _ in events.append("remove") }
+        )
+        let result = try await finalizer.finishScrolling(
+            copy: { events.append("copy") }, chooseDestination: { nil },
+            createArtifact: { events.append("create"); return self.artifact() }, history: .init()
+        )
+        XCTAssertNil(result)
+        XCTAssertEqual(events, ["copy"])
+    }
+
+    func testExportFailureDoesNotRegisterHistoryAndAllowsRetry() async throws {
+        var failed = true
+        var events: [String] = []
+        let finalizer = CaptureExtensionOutputFinalizer(
+            export: { _, _ in events.append("export"); if failed { throw CocoaError(.fileWriteNoPermission) } },
+            register: { _, _ in events.append("history") }, remove: { _ in events.append("remove") }
+        )
+        let destination = URL(fileURLWithPath: "/tmp/review-result.png")
+        do {
+            _ = try await finalizer.finishScrolling(copy: {}, chooseDestination: { destination }, createArtifact: { self.artifact() }, history: .init())
+            XCTFail("导出失败必须传播")
+        } catch { }
+        XCTAssertEqual(events, ["export"])
+        failed = false
+        _ = try await finalizer.finishScrolling(copy: {}, chooseDestination: { destination }, createArtifact: { self.artifact() }, history: .init())
+        XCTAssertEqual(events, ["export", "export", "history"])
+    }
+
+    func testGIFWithHistoryDisabledDeletesInternalFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("recording.gif")
+        try Data("GIF89a".utf8).write(to: file)
+        let finalizer = CaptureExtensionOutputFinalizer(
+            export: { _, _ in XCTFail("GIF 无需自动导出") },
+            register: { _, _ in XCTFail("关闭历史不登记") }, remove: { _ in try FileManager.default.removeItem(at: file) }
+        )
+        try await finalizer.finish(artifact(), destination: nil, history: .init(isEnabled: false, keepsFilesWhenDisabled: false))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testCancelledCompletionCannotCreateOrExportArtifact() async {
+        var events: [String] = []
+        let finalizer = CaptureExtensionOutputFinalizer(export: { _, _ in events.append("export") }, register: { _, _ in events.append("history") }, remove: { _ in })
+        let task = Task {
+            try await finalizer.finishScrolling(
+                copy: { events.append("copy") }, chooseDestination: { URL(fileURLWithPath: "/tmp/cancelled.png") },
+                createArtifact: {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return self.artifact()
+                }, history: .init()
+            )
+        }
+        do { _ = try await task.value; XCTFail("取消必须传播") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertEqual(events, ["copy"])
+    }
+
+    func testRetentionFailureCannotReturnSuccess() async {
+        let finalizer = CaptureExtensionOutputFinalizer(export: { _, _ in }, register: { _, _ in throw CocoaError(.fileWriteNoPermission) }, remove: { _ in throw CocoaError(.fileWriteNoPermission) })
+        for history in [ScreenshotHistoryConfiguration(), .init(isEnabled: false, keepsFilesWhenDisabled: false)] {
+            do { try await finalizer.finish(artifact(), destination: nil, history: history); XCTFail("登记或清理失败必须传播") }
+            catch { }
+        }
+    }
+
+    private func artifact() -> ScreenshotArtifact {
+        .init(id: UUID(), createdAt: .now, captureMode: .region, relativePath: "Captures/review.gif", thumbnailRelativePath: nil,
+              pointSize: .init(width: 10, height: 10), pixelSize: .init(width: 20, height: 20), uniformTypeIdentifier: "com.compuserve.gif", sha256: "test", displays: [])
+    }
+}
+
+@MainActor
+private final class PreparationPresenterStub: ScreenshotPreparationPresenting {
+    var isVisible = false
+    var showCount = 0
+    var onCancel: (@MainActor () -> Void)?
+    func show(onCancel: @escaping @MainActor () -> Void) {
+        isVisible = true
+        showCount += 1
+        self.onCancel = onCancel
+    }
+    func hide() { isVisible = false }
+}
+
+@MainActor
+private final class PreparingSelectionStub: ScreenshotSelectionPresenting {
+    var onPrepare: @MainActor () async throws -> Void = {}
+    var onSelect: @MainActor () -> Void = {}
+    var selectCount = 0
+    func prepare(from content: ScreenshotSelectionContent) async throws { try await onPrepare() }
+    func select(from content: ScreenshotSelectionContent) async -> ScreenshotSelectionResult? {
+        selectCount += 1
+        onSelect()
+        return nil
+    }
+    func cancel() {}
 }

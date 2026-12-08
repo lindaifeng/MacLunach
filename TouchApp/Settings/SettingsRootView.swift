@@ -97,79 +97,78 @@ struct SettingsRootView: View {
             PanelThemeBackground(
                 theme: theme,
                 reduceTransparency: reduceTransparency,
-                themeColorOpacity: themeStore.themeColorOpacity
+                themeColorOpacity: themeStore.themeColorOpacity,
+                includesBlur: false,
+                underlay: 0.3
             )
 
-            HStack(spacing: 0) {
-                sidebar
-                    .frame(width: 196)
-                SettingsDivider(theme: theme)
-                    .frame(width: 1)
-                ScrollViewReader { proxy in
+            GeometryReader { geometry in
+                HStack(spacing: 0) {
+                    sidebar
+                        .frame(width: geometry.size.width < 740 ? 168 : 196)
+                    SettingsDivider(theme: theme)
+                        .frame(width: 1)
                     ScrollView {
-                        Color.clear
-                            .frame(height: 0)
-                            .id("settings-detail-top")
                         settingsDetail
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 30)
+                            .padding(.horizontal, geometry.size.width < 740 ? 20 : 30)
                             .padding(.vertical, 26)
                     }
+                    .scrollFadeMask(top: 10, bottom: 10)
+                    .id(navigationDetailID)
                     .scrollIndicators(.hidden)
-                    .onChange(of: navigation.section) { _, _ in
-                        scrollDetailToTop(using: proxy)
-                    }
-                    .onChange(of: navigation.featureID) { _, _ in
-                        scrollDetailToTop(using: proxy)
-                    }
                 }
             }
         }
+        .clipShape(RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous)
+                .stroke(theme.panel.edgeBorder.color, lineWidth: 0.5)
+        }
         .ignoresSafeArea(.container, edges: .top)
-        .tint(theme.accent.color)
+        .tint(theme.interactiveAccent.color)
         .preferredColorScheme(settingsColorScheme)
     }
 
+    private var navigationDetailID: String {
+        "\(navigation.section.rawValue)-\(navigation.featureID ?? "root")"
+    }
+
     private var settingsColorScheme: ColorScheme? {
-        switch themeStore.theme {
-        case .night, .graphite:
-            return .dark
-        case .day:
-            return .light
-        case .defaultGlass:
-            return nil
-        }
+        themeStore.theme.isDark ? .dark : .light
     }
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack {
-                WindowDragHandle()
-                    .accessibilityHidden(true)
-                HStack(spacing: 8) {
-                    BrandLogoView(size: 26)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("一念")
-                            .font(.custom("PingFangSC-Semibold", fixedSize: 17))
-                            .foregroundStyle(theme.icon.brandGradient.gradient)
-                        Text("偏好设置")
-                            .font(.custom("PingFangSC-Medium", fixedSize: 10.5))
-                            .foregroundStyle(theme.text.secondary.color)
+                VStack(alignment: .leading, spacing: 0) {
+                    Color.clear.frame(height: 28)
+                    HStack(spacing: 8) {
+                        BrandLogoView(size: 26, tint: theme.text.primary.color)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("一念")
+                                .font(.custom("PingFangSC-Semibold", fixedSize: 17))
+                                .foregroundStyle(theme.text.primary.color)
+                            Text("偏好设置")
+                                .font(.custom("PingFangSC-Medium", fixedSize: 10.5))
+                                .foregroundStyle(theme.text.secondary.color)
+                        }
+                        Spacer()
                     }
-                    Spacer()
+                    .padding(.horizontal, 20)
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 27)
             }
-            .frame(height: 84)
+            .frame(height: 88)
             .accessibilityIdentifier("settings.drag-handle")
 
-            VStack(spacing: 3) {
-                ForEach(TouchSettingsSection.allCases) { item in
-                    sidebarItem(item)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 3) {
+                    ForEach(TouchSettingsSection.allCases) { item in
+                        sidebarItem(item)
+                    }
                 }
+                .padding(.horizontal, 10)
             }
-            .padding(.horizontal, 10)
 
             Spacer()
         }
@@ -185,23 +184,24 @@ struct SettingsRootView: View {
             HStack(spacing: 10) {
                 Image(systemName: item.symbol)
                     .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(isSelected ? theme.accent.color : theme.icon.neutral.color)
                     .frame(width: 17)
                 Text(item.title)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                 Spacer()
             }
-            .foregroundStyle(isSelected ? theme.accent.color : theme.text.secondary.color)
+            .foregroundStyle(isSelected ? theme.text.primary.color : theme.text.secondary.color)
             .padding(.horizontal, 11)
             .frame(maxWidth: .infinity, minHeight: 35, maxHeight: 35, alignment: .leading)
             .contentShape(Rectangle())
             .background(
-                isSelected ? theme.accent.color.opacity(0.13) : .clear,
+                isSelected ? theme.card.selectedFill.color : .clear,
                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
             .overlay(alignment: .leading) {
                 if isSelected {
                     Capsule()
-                        .fill(theme.accent.color)
+                        .fill(theme.interactiveAccent.color)
                         .frame(width: 2, height: 18)
                 }
             }
@@ -211,14 +211,6 @@ struct SettingsRootView: View {
         .buttonStyle(.plain)
         .accessibilityIdentifier(item.accessibilityIdentifier)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-
-    private func scrollDetailToTop(using proxy: ScrollViewProxy) {
-        DispatchQueue.main.async {
-            withAnimation(.easeOut(duration: 0.18)) {
-                proxy.scrollTo("settings-detail-top", anchor: .top)
-            }
-        }
     }
 
     @ViewBuilder

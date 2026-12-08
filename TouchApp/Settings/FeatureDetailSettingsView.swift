@@ -18,6 +18,8 @@ struct FeatureSettingsHost: View {
 }
 
 struct FeatureDetailSettingsView: View {
+    @EnvironmentObject private var screenshotEnvironment: ScreenshotEnvironment
+    @State private var presentsRecentScreenshots = false
     @EnvironmentObject private var featureStore: FeatureAreaStore
     @State private var shortcutError: String?
     @State private var globalShortcutError: String?
@@ -41,7 +43,7 @@ struct FeatureDetailSettingsView: View {
             Button(action: onBack) {
                 Label("返回功能区", systemImage: "chevron.left")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(theme.accent.color)
+                    .foregroundStyle(theme.interactiveAccent.color)
             }
             .buttonStyle(.plain)
 
@@ -62,8 +64,8 @@ struct FeatureDetailSettingsView: View {
                     }
                     SettingsDivider(theme: theme)
                     ShortcutRecorderView(
-                        title: "快捷键",
-                        detail: "默认使用 Option + 主键；后台运行时可直接触发，须含有特殊按键",
+                        title: "全局快捷键",
+                        detail: "后台运行时可直接呼出该功能；默认未设置，建议使用多修饰键组合避免与其他应用冲突",
                         allowedModifierCounts: 1...2,
                         shortcut: featureStore.globalShortcut(for: featureID)
                             ?? .init(modifiers: [], key: ""),
@@ -91,6 +93,7 @@ struct FeatureDetailSettingsView: View {
                 }
             }
         }
+        .task { await screenshotEnvironment.refreshServiceState() }
     }
 
     @ViewBuilder
@@ -105,7 +108,13 @@ struct FeatureDetailSettingsView: View {
                             name: .startTouchFocusSession,
                             object: request
                         )
-                    }
+                    },
+                    appearance: .init(
+                        text: theme.text.primary.color,
+                        secondaryText: theme.text.secondary.color,
+                        accent: theme.interactiveAccent.color,
+                        surface: theme.search.fill.color
+                    )
                 )
             )
         } else {
@@ -128,7 +137,7 @@ struct FeatureDetailSettingsView: View {
                 ShortcutRecorderView(
                     title: "所有显示器截图快捷键",
                     shortcut: shortcut,
-                    errorMessage: allDisplaysShortcutError,
+                    errorMessage: allDisplaysShortcutError ?? featureStore.screenshotShortcutRegistrationErrors[.allDisplays],
                     theme: theme
                 ) { shortcut in
                     allDisplaysShortcutError = featureStore.updateScreenshotModeShortcut(
@@ -142,7 +151,7 @@ struct FeatureDetailSettingsView: View {
                 ShortcutRecorderView(
                     title: "屏幕取色快捷键",
                     shortcut: shortcut,
-                    errorMessage: colorPickerShortcutError,
+                    errorMessage: colorPickerShortcutError ?? featureStore.screenshotShortcutRegistrationErrors[.colorPicker],
                     theme: theme
                 ) { shortcut in
                     colorPickerShortcutError = featureStore.updateScreenshotModeShortcut(
@@ -156,16 +165,56 @@ struct FeatureDetailSettingsView: View {
             SettingsDivider(theme: theme)
             screenshotSaveLocationRow
             SettingsDivider(theme: theme)
-            SettingsToggleRow("截图后显示标注工具栏", isOn: screenshotBinding(\.showsAnnotationToolbar), theme: theme)
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("最近截图").font(.system(size: 13, weight: .medium)).foregroundStyle(theme.text.primary.color)
+                    Text("找回最近的图片，继续标注、复制或保存").font(.system(size: 11)).foregroundStyle(theme.text.secondary.color)
+                }
+                Spacer()
+                Button("查看") { presentsRecentScreenshots = true }
+                    .buttonStyle(.plain).foregroundStyle(theme.interactiveAccent.color)
+                    .accessibilityIdentifier("screenshot.recent.open")
+            }
+            .sheet(isPresented: $presentsRecentScreenshots) {
+                ScreenshotRecentArtifactsView(coordinator: screenshotEnvironment.coordinator, theme: theme)
+            }
+            SettingsDivider(theme: theme)
+            SettingsToggleRow("选区中显示标注工具", isOn: screenshotBinding(\.showsAnnotationToolbar), theme: theme)
             SettingsDivider(theme: theme)
             SettingsToggleRow("截图后自动复制到剪贴板", isOn: screenshotBinding(\.copiesToClipboard), theme: theme)
             SettingsDivider(theme: theme)
+            SettingsToggleRow("显示右下角悬浮缩略图", isOn: screenshotBinding(\.showsFloatingThumbnail), theme: theme)
+            SettingsDivider(theme: theme)
             SettingsToggleRow("显示钉图操作", isOn: screenshotBinding(\.showsPinAction), theme: theme)
+            if screenshotEnvironment.isServiceIsolated {
+                SettingsDivider(theme: theme)
+                screenshotServiceIsolatedNotice
+            }
         default:
             Text("此功能没有可配置项。")
                     .font(.system(size: 12))
                 .foregroundStyle(theme.text.secondary.color)
         }
+    }
+
+    /// 截图服务连续失败进入熔断后的状态提示。下一次截图会自动做半开探测恢复，
+    /// 这里只如实告知用户，避免功能看似可用却静默失效。
+    private var screenshotServiceIsolatedNotice: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(theme.text.failure.color)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("截图服务暂时不可用")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(theme.text.primary.color)
+                Text("服务连续失败已暂停调用；下一次截图会自动尝试恢复。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.text.secondary.color)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityIdentifier("settings.screenshot.service-isolated")
     }
 
     private var screenshotSaveLocationRow: some View {
@@ -183,10 +232,10 @@ struct FeatureDetailSettingsView: View {
             Spacer(minLength: 16)
             Button("选择文件夹") { chooseScreenshotSaveLocation() }
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(theme.accent.color)
+                .foregroundStyle(theme.interactiveAccent.color)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(theme.accent.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(theme.interactiveAccent.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("settings.screenshot.save-location")
         }
@@ -247,10 +296,10 @@ struct FeatureDetailSettingsView: View {
                         featureStore.updateScreenshotConfiguration(\.defaultDelay, to: delay)
                     }
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isSelected ? theme.accent.color : theme.text.secondary.color)
+                    .foregroundStyle(isSelected ? theme.interactiveAccent.color : theme.text.secondary.color)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                    .background(isSelected ? theme.accent.color.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(isSelected ? theme.interactiveAccent.color.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .buttonStyle(.plain)
                 }
             }

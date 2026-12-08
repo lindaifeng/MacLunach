@@ -132,3 +132,8 @@ import Testing
         try paths.relativePath(for: link.appendingPathComponent("escaped.png"))
     }
 }
+
+@Test func legacySelectionContentDefaultsToNoFrozenArtifacts() throws {
+    let content = try JSONDecoder().decode(ScreenshotSelectionContent.self, from: Data("{\"displays\":[],\"windows\":[]}".utf8))
+    #expect(content.frozenArtifacts.isEmpty)
+}

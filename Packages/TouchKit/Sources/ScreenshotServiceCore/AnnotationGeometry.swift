@@ -28,14 +28,23 @@ public enum AnnotationGeometry {
     }
 
     public static func boundingRect(_ points: [CGPoint]) -> CGRect? {
-        guard let first = points.first, let last = points.last,
-              first.x.isFinite, first.y.isFinite,
-              last.x.isFinite, last.y.isFinite else { return nil }
+        let finitePoints = points.filter { $0.x.isFinite && $0.y.isFinite }
+        guard finitePoints.count >= 2, let first = finitePoints.first else { return nil }
+        var minX = first.x
+        var maxX = first.x
+        var minY = first.y
+        var maxY = first.y
+        for point in finitePoints.dropFirst() {
+            minX = min(minX, point.x)
+            maxX = max(maxX, point.x)
+            minY = min(minY, point.y)
+            maxY = max(maxY, point.y)
+        }
         return CGRect(
-            x: min(first.x, last.x),
-            y: min(first.y, last.y),
-            width: abs(last.x - first.x),
-            height: abs(last.y - first.y)
+            x: minX,
+            y: minY,
+            width: maxX - minX,
+            height: maxY - minY
         )
     }
 

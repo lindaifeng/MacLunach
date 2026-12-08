@@ -1,12 +1,248 @@
 import CoreGraphics
+import AppKit
 import Foundation
 import ImageIO
 import ScreenshotFeature
 import ScreenshotServiceCore
+@preconcurrency import ScreenCaptureKit
 import Testing
 
 @Suite("ScreenCaptureEngine")
 struct ScreenCaptureEngineTests {
+    @Test("准备提示窗口被精确排除，不排除普通窗口和钉图")
+    func preparationWindowIsExcludedByExactTitle() {
+        #expect(LiveScreenCaptureBackend.excludesPreparationWindow(title: ScreenshotSelectionContent.preparationWindowTitle))
+        #expect(!LiveScreenCaptureBackend.excludesPreparationWindow(title: "钉图"))
+        #expect(!LiveScreenCaptureBackend.excludesPreparationWindow(title: "其他窗口"))
+        #expect(!LiveScreenCaptureBackend.excludesPreparationWindow(title: nil))
+    }
+
+    @Test("真实冻结排除准备浮层并保留其下方画面",
+          .enabled(if: CGPreflightScreenCaptureAccess(), "需要屏幕录制权限"))
+    @MainActor
+    func liveFreezeExcludesPreparationSurfaceWithoutRemovingOtherWindows() async throws {
+        _ = NSApplication.shared
+        let screen = try #require(NSScreen.main)
+        let rect = NSRect(x: screen.visibleFrame.midX - 64, y: screen.visibleFrame.midY - 64, width: 128, height: 128)
+        func surface(title: String, color: NSColor) -> NSPanel {
+            let panel = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.title = title
+            panel.level = .screenSaver
+            panel.hidesOnDeactivate = false
+            panel.isOpaque = true
+            panel.backgroundColor = color
+            panel.hasShadow = false
+            panel.orderFrontRegardless()
+            panel.displayIfNeeded()
+            return panel
+        }
+        let control = surface(title: "screenshot.audit.control", color: .black)
+        let preparation = surface(title: ScreenshotSelectionContent.preparationWindowTitle, color: .red)
+        defer { preparation.orderOut(nil); control.orderOut(nil) }
+        let backend = LiveScreenCaptureBackend()
+        let frozen = try await backend.freezeDisplays(exclusions: .touchDefaults)
+        #expect(!frozen.content.windows.contains { $0.title == ScreenshotSelectionContent.preparationWindowTitle })
+        let window = try #require(frozen.content.windows.first { $0.id == UInt32(control.windowNumber) })
+        let center = CGPoint(x: window.frame.x + window.frame.width / 2, y: window.frame.y + window.frame.height / 2)
+        let display = try #require(frozen.content.displays.first {
+            CGRect(x: $0.frame.x, y: $0.frame.y, width: $0.frame.width, height: $0.frame.height).contains(center)
+        })
+        let frame = try #require(frozen.images[display.id]?.image)
+        let point = CGRect(x: (center.x - display.frame.x) * display.scaleFactor,
+                           y: (center.y - display.frame.y) * display.scaleFactor, width: 1, height: 1)
+        let pixel = try #require(frame.cropping(to: point))
+        var bytes = [UInt8](repeating: 0, count: 4)
+        bytes.withUnsafeMutableBytes { buffer in
+            let context = CGContext(data: buffer.baseAddress, width: 1, height: 1, bitsPerComponent: 8,
+                bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            context.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        }
+        // 红色准备层被排除，底层黑色控制窗口仍被捕获；不能排除整个宿主应用。
+        #expect(bytes[0] < 8 && bytes[1] < 8 && bytes[2] < 8)
+    }
+
+    @Test("真实冻结原帧和裁剪保留 Retina 分辨率",
+          .enabled(if: CGPreflightScreenCaptureAccess(), "需要屏幕录制权限"))
+    func liveFrozenCapturePreservesRetinaResolution() async throws {
+        let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        let fixture = try makeEngineFixture(backend: LiveScreenCaptureBackend())
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let started = ContinuousClock.now
+        let frozen = try await fixture.engine.freezeSelectionContent()
+        print("冻结全部屏幕耗时：\(started.duration(to: .now))")
+        for display in shareable.displays {
+            let scale = Double(SCContentFilter(display: display, excludingWindows: []).pointPixelScale)
+            let descriptor = try #require(frozen.displays.first { $0.id == display.displayID })
+            let frame = try #require(frozen.frozenArtifacts.first { $0.displays.first?.id == display.displayID })
+            #expect(frame.pixelSize == .init(width: ceil(display.frame.width * scale), height: ceil(display.frame.height * scale)))
+            let artifact = try await fixture.engine.capture(.init(mode: .region,
+                target: .region(displayID: display.displayID,
+                    rect: .init(x: descriptor.frame.x, y: descriptor.frame.y, width: 583, height: 130)),
+                frozenContent: frozen))
+            let source = try #require(CGImageSourceCreateWithURL(fixture.root.appendingPathComponent(artifact.relativePath) as CFURL, nil))
+            let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            #expect(image.width == Int(ceil(583 * scale)))
+            #expect(image.height == Int(ceil(130 * scale)))
+            let frozenSource = try #require(CGImageSourceCreateWithURL(fixture.root.appendingPathComponent(frame.relativePath) as CFURL, nil))
+            let frozenImage = try #require(CGImageSourceCreateImageAtIndex(frozenSource, 0, nil))
+            let originalCrop = try #require(frozenImage.cropping(to: CGRect(x: 0, y: 0,
+                width: ceil(583 * scale), height: ceil(130 * scale))))
+            #expect(try nativePixelBytes(image) == nativePixelBytes(originalCrop))
+            print("真实冻结截图 display=\(display.displayID) scale=\(scale) crop=\(image.width)×\(image.height)")
+        }
+    }
+
+    @Test("真实显示器元数据保留 ScreenCaptureKit 的像素倍率",
+          .enabled(if: CGPreflightScreenCaptureAccess(), "需要屏幕录制权限"))
+    func liveDisplayMetadataPreservesCapturePixelScale() async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        let snapshot = try await LiveScreenCaptureBackend().availableContent()
+        for display in content.displays {
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let scale = Double(filter.pointPixelScale)
+            let descriptor = try #require(snapshot.displays.first { $0.id == display.displayID })
+            #expect(descriptor.scaleFactor == scale)
+            #expect(descriptor.pixelSize == .init(width: ceil(display.frame.width * scale),
+                                                 height: ceil(display.frame.height * scale)))
+            let crop = try DisplayGeometry.captureGeometry(
+                for: .init(x: descriptor.frame.x, y: descriptor.frame.y, width: 583, height: 130),
+                on: descriptor)
+            #expect(crop.pixelSize == .init(width: ceil(583 * scale), height: ceil(130 * scale)))
+        }
+    }
+
+    @Test("多屏冻结同时发起捕获")
+    func frozenDisplaysCaptureConcurrently() async throws {
+        let backend = OverlappingDisplayBackend()
+        let fixture = try makeEngineFixture(backend: backend)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let content = try await fixture.engine.freezeSelectionContent()
+        #expect(content.frozenArtifacts.count == 2)
+        #expect(await backend.maximumConcurrentCaptures == 2)
+    }
+
+    @Test("冻结全部屏幕使用单次后端快照")
+    func frozenCaptureUsesSingleBackendSnapshot() async throws {
+        let backend = RecordingCaptureBackend(snapshot: .init(displays: [
+            descriptor(id: 7, frame: .init(x: 0, y: 0, width: 10, height: 8))], windows: []),
+            images: [7: solidImage(width: 10, height: 8, red: 1, green: 2, blue: 3)])
+        let fixture = try makeEngineFixture(backend: backend)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let content = try await fixture.engine.freezeSelectionContent()
+        #expect(await backend.frozenSnapshotRequests == 1)
+        #expect(content.frozenArtifacts.count == 1)
+    }
+
+    @Test("冻结临时帧不压缩并保留原生像素")
+    func frozenFrameUsesUncompressedLosslessStorage() async throws {
+        let display = descriptor(id: 7, frame: .init(x: 0, y: 0, width: 10, height: 8), scale: 2)
+        let image = verticalBandsImage(width: 20, height: 16, top: (255, 0, 0), bottom: (0, 0, 255))
+        let fixture = try makeEngineFixture(backend: RecordingCaptureBackend(
+            snapshot: .init(displays: [display], windows: []), images: [7: image]))
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let content = try await fixture.engine.freezeSelectionContent()
+        let artifact = try #require(content.frozenArtifacts.first)
+        let source = try #require(CGImageSourceCreateWithURL(fixture.root.appendingPathComponent(artifact.relativePath) as CFURL, nil))
+        #expect(artifact.uniformTypeIdentifier == "public.tiff")
+        let properties = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any])
+        let tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any]
+        #expect((tiff?[kCGImagePropertyTIFFCompression as String] as? NSNumber)?.intValue == 1)
+        #expect((properties[kCGImagePropertyDPIWidth as String] as? NSNumber)?.doubleValue == 144)
+        let storedImage = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        #expect(try nativePixelBytes(storedImage) == nativePixelBytes(image))
+    }
+
+    @Test("冻结后裁剪不再次访问动态屏幕")
+    func frozenCaptureDoesNotRecapture() async throws {
+        let display = descriptor(id: 7, frame: .init(x: -10, y: -8, width: 10, height: 8), scale: 2)
+        let backend = RecordingCaptureBackend(snapshot: .init(displays: [display], windows: []),
+            images: [7: verticalBandsImage(width: 20, height: 16, top: (255, 0, 0), bottom: (0, 0, 255))])
+        let fixture = try makeEngineFixture(backend: backend)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let content = try await fixture.engine.freezeSelectionContent()
+        let artifact = try await fixture.engine.capture(.init(mode: .region,
+            target: .region(displayID: 7, rect: .init(x: -9, y: -7, width: 3, height: 2)),
+            frozenContent: content))
+        #expect(await backend.recordedPlans.count == 1)
+        #expect(artifact.pixelSize == .init(width: 6, height: 4))
+        let image = try #require(CGImageSourceCreateWithURL(fixture.root.appendingPathComponent(artifact.relativePath) as CFURL, nil))
+        let pixel = rgba(atX: 0, y: 0, in: try #require(CGImageSourceCreateImageAtIndex(image, 0, nil)))
+        #expect(pixel.red == 255 && pixel.blue == 0)
+    }
+
+    @Test("外接屏选区不读取无关屏原帧且保留像素倍率")
+    func externalDisplayCropIgnoresUnselectedFrozenFrame() async throws {
+        let internalDisplay = descriptor(id: 1, frame: .init(x: 0, y: 0, width: 10, height: 8), scale: 2)
+        let externalDisplay = descriptor(id: 22, frame: .init(x: -10, y: -8, width: 10, height: 8), scale: 2)
+        let backend = RecordingCaptureBackend(snapshot: .init(displays: [internalDisplay, externalDisplay], windows: []),
+            images: [1: solidImage(width: 20, height: 16, red: 1, green: 2, blue: 3),
+                     22: solidImage(width: 20, height: 16, red: 21, green: 50, blue: 93)])
+        let fixture = try makeEngineFixture(backend: backend)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let content = try await fixture.engine.freezeSelectionContent()
+        let unrelated = try #require(content.frozenArtifacts.first { $0.displays.first?.id == 1 })
+        try FileManager.default.removeItem(at: fixture.root.appendingPathComponent(unrelated.relativePath))
+        let artifact = try await fixture.engine.capture(.init(mode: .region,
+            target: .region(displayID: 22, rect: .init(x: -9, y: -7, width: 3, height: 2)), frozenContent: content))
+        #expect(artifact.displays.map(\.id) == [22])
+        #expect(artifact.pixelSize == .init(width: 6, height: 4))
+        let source = try #require(CGImageSourceCreateWithURL(fixture.root.appendingPathComponent(artifact.relativePath) as CFURL, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        #expect(rgba(atX: 0, y: 0, in: image).blue == 93)
+    }
+
+    @Test("冻结中途失败清理已写入的原帧")
+    func failedFreezeCleansPreviousDisplays() async throws {
+        let backend = RecordingCaptureBackend(snapshot: .init(displays: [
+            descriptor(id: 1, frame: .init(x: 0, y: 0, width: 10, height: 8)),
+            descriptor(id: 2, frame: .init(x: 10, y: 0, width: 10, height: 8))], windows: []),
+            images: [1: solidImage(width: 10, height: 8, red: 1, green: 2, blue: 3)])
+        let fixture = try makeEngineFixture(backend: backend)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        await #expect(throws: ScreenshotFeatureError.targetUnavailable) { try await fixture.engine.freezeSelectionContent() }
+        #expect(recursiveFiles(at: fixture.root).isEmpty)
+    }
+
+    @Test("跨屏窗口冻结裁剪复用负坐标和不同缩放的原图")
+    func frozenWindowAcrossDisplaysUsesOriginalFrames() async throws {
+        let backend = RecordingCaptureBackend(snapshot: .init(displays: [
+            descriptor(id: 1, frame: .init(x: -10, y: 0, width: 10, height: 10), scale: 2),
+            descriptor(id: 2, frame: .init(x: 0, y: 0, width: 10, height: 10), scale: 1)],
+            windows: [.init(id: 55, ownerBundleIdentifier: "example", title: "跨屏", frame: .init(x: -5, y: 0, width: 10, height: 10), isOnScreen: true)]),
+            images: [1: solidImage(width: 20, height: 20, red: 255, green: 0, blue: 0),
+                2: solidImage(width: 10, height: 10, red: 0, green: 0, blue: 255)])
+        let fixture = try makeEngineFixture(backend: backend)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let content = try await fixture.engine.freezeSelectionContent()
+        let artifact = try await fixture.engine.capture(.init(mode: .window, target: .window(windowID: 55), windowShadow: .excluded, frozenContent: content))
+        #expect(await backend.recordedPlans.count == 2)
+        #expect(artifact.pointSize == .init(width: 10, height: 10))
+        #expect(artifact.pixelSize == .init(width: 20, height: 20))
+        let source = try #require(CGImageSourceCreateWithURL(fixture.root.appendingPathComponent(artifact.relativePath) as CFURL, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        #expect(rgba(atX: 2, y: 2, in: image).red == 255)
+        #expect(rgba(atX: 17, y: 2, in: image).blue == 255)
+    }
+
+    @Test("冻结清理拒绝通过符号链接删除正式截图")
+    func frozenCleanupRejectsSymlinkIntoCaptures() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let captures = root.appendingPathComponent("Captures")
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("Frozen"), withDestinationURL: captures)
+        let id = UUID()
+        let original = captures.appendingPathComponent("\(id.uuidString.lowercased()).png")
+        try Data("必须保留".utf8).write(to: original)
+        let artifact = ScreenshotArtifact(id: id, createdAt: .now, captureMode: .fullScreen,
+            relativePath: "Frozen/\(id.uuidString.lowercased()).png", thumbnailRelativePath: nil,
+            pointSize: .init(width: 1, height: 1), pixelSize: .init(width: 1, height: 1),
+            uniformTypeIdentifier: "public.png", sha256: "fixture", displays: [])
+        let store = ScreenshotFileStore(rootURL: root)
+        await #expect(throws: ScreenshotFeatureError.targetUnavailable) { try await store.discardFrozenImages([artifact]) }
+        #expect(try Data(contentsOf: original) == Data("必须保留".utf8))
+    }
+
     @Test("多屏 fixture 覆盖负坐标与不同缩放布局")
     func mixedScaleFixtureProducesStableLayout() throws {
         struct Fixture: Decodable { let displays: [ScreenshotDisplayDescriptor] }
@@ -269,8 +505,8 @@ struct ScreenCaptureEngineTests {
         #expect(rgba(atX: 0, y: 0, in: composite) != rgba(atX: 0, y: 1, in: composite))
     }
 
-    @Test("主程序、XPC、缩略图、编辑器和钉图都进入排除计划")
-    func touchWindowsAndProcessesAreExcluded() async throws {
+    @Test("主程序与截图工具窗口排除，但钉图作为应用窗口例外保留")
+    func touchWindowsAreExcludedWhilePinnedWindowsAreExcepted() async throws {
         let backend = RecordingCaptureBackend(
             snapshot: .init(
                 displays: [descriptor(id: 1, frame: .init(x: 0, y: 0, width: 10, height: 10))],
@@ -285,7 +521,8 @@ struct ScreenCaptureEngineTests {
                 serviceBundleIdentifiers: ["me.touch.launcher.ScreenshotService"],
                 thumbnailWindowIDs: [101],
                 editorWindowIDs: [102],
-                pinnedWindowIDs: [103, 104]
+                pinnedWindowIDs: [103, 104],
+                pinnedWindowTitles: ["钉图"]
             )
         )
 
@@ -295,7 +532,9 @@ struct ScreenCaptureEngineTests {
         #expect(Set(plan.excludedApplicationBundleIdentifiers) == [
             "me.touch.launcher", "me.touch.launcher.ScreenshotService"
         ])
-        #expect(Set(plan.excludedWindowIDs) == [101, 102, 103, 104])
+        #expect(Set(plan.excludedWindowIDs) == [101, 102])
+        #expect(Set(plan.exceptedWindowIDs) == [103, 104])
+        #expect(Set(plan.exceptedWindowTitles) == ["钉图"])
     }
 
     @Test("标注通过捕获引擎写入最终截图产物")
@@ -481,6 +720,7 @@ private actor RecordingCaptureBackend: ScreenCaptureBackend {
     let snapshot: ScreenCaptureContentSnapshot
     let images: [UInt32: CGImage]
     private(set) var recordedPlans: [ScreenCapturePlan] = []
+    private(set) var frozenSnapshotRequests = 0
 
     init(snapshot: ScreenCaptureContentSnapshot, images: [UInt32: CGImage]) {
         self.snapshot = snapshot
@@ -488,6 +728,21 @@ private actor RecordingCaptureBackend: ScreenCaptureBackend {
     }
 
     func availableContent() async throws -> ScreenCaptureContentSnapshot { snapshot }
+
+    func freezeDisplays(exclusions: ScreenshotCaptureExclusions) async throws -> (
+        content: ScreenCaptureContentSnapshot, images: [UInt32: CapturedScreenImage]
+    ) {
+        frozenSnapshotRequests += 1
+        var frames: [UInt32: CapturedScreenImage] = [:]
+        for display in snapshot.displays {
+            frames[display.id] = try await capture(.init(filter: .display(displayID: display.id),
+                sourceRect: .init(x: 0, y: 0, width: display.frame.width, height: display.frame.height),
+                pixelSize: display.pixelSize, excludedApplicationBundleIdentifiers: exclusions.allBundleIdentifiers,
+                excludedWindowIDs: exclusions.allWindowIDs, ignoresWindowShadow: true,
+                exceptedWindowIDs: exclusions.allExceptedWindowIDs, exceptedWindowTitles: exclusions.allExceptedWindowTitles))
+        }
+        return (snapshot, frames)
+    }
 
     func capture(_ plan: ScreenCapturePlan) async throws -> CapturedScreenImage {
         recordedPlans.append(plan)
@@ -498,6 +753,24 @@ private actor RecordingCaptureBackend: ScreenCaptureBackend {
         }
         guard let image = images[id] else { throw ScreenshotFeatureError.targetUnavailable }
         return CapturedScreenImage(image: image)
+    }
+}
+
+private actor OverlappingDisplayBackend: ScreenCaptureBackend {
+    private var activeCaptures = 0
+    private(set) var maximumConcurrentCaptures = 0
+
+    func availableContent() async throws -> ScreenCaptureContentSnapshot {
+        .init(displays: [descriptor(id: 1, frame: .init(x: 0, y: 0, width: 10, height: 8)),
+                         descriptor(id: 2, frame: .init(x: 10, y: 0, width: 10, height: 8))], windows: [])
+    }
+
+    func capture(_ plan: ScreenCapturePlan) async throws -> CapturedScreenImage {
+        activeCaptures += 1
+        maximumConcurrentCaptures = max(maximumConcurrentCaptures, activeCaptures)
+        defer { activeCaptures -= 1 }
+        try await Task.sleep(for: .milliseconds(100))
+        return .init(image: solidImage(width: 10, height: 8, red: 1, green: 2, blue: 3))
     }
 }
 
@@ -594,6 +867,20 @@ private func p3SolidImage(components: [CGFloat]) throws -> CGImage {
     context.setFillColor(try #require(CGColor(colorSpace: colorSpace, components: components)))
     context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
     return try #require(context.makeImage())
+}
+
+/// 将两张图片转换至相同的 sRGB RGBA 表示，逐像素检查裁剪、渲染和 PNG 存储没有改变内容。
+private func nativePixelBytes(_ image: CGImage) throws -> [UInt8] {
+    var bytes = [UInt8](repeating: 0, count: image.width * image.height * 4)
+    let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    try bytes.withUnsafeMutableBytes { buffer in
+        let context = try #require(CGContext(data: buffer.baseAddress, width: image.width, height: image.height,
+            bitsPerComponent: 8, bytesPerRow: image.width * 4, space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.interpolationQuality = .none
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    }
+    return bytes
 }
 
 private func verticalBandsImage(

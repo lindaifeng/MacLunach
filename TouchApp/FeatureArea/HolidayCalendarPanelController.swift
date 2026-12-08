@@ -23,104 +23,130 @@ final class HolidayCalendarPanelController: NSObject, NSWindowDelegate, FeatureP
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.level = .floating
+        panel.isFloatingPanel = false
+        panel.level = .normal
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
         panel.contentView = NSHostingView(rootView: HolidayCalendarPanelView().environmentObject(themeStore))
-        installWindowTopDragRegion(in: panel)
+        installWindowTopDragRegion(in: panel, height: 28, leadingInset: 68)
     }
 
     var sessionWindow: NSWindow { panel }
+    var remainsVisibleWhenApplicationIsInactive: Bool { true }
 
     func show() {
         cancelFeaturePanelDismissal(panel)
-        panel.center()
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        TouchScreenPlacement.center(panel)
+        presentFeaturePanelWindow(panel)
     }
 
     func windowWillClose(_ notification: Notification) { onClose() }
 
     func windowDidResignKey(_ notification: Notification) {
-        dismissFeaturePanelAfterResigningKey(panel)
+        dismissFeaturePanelAfterResigningKey(panel, keepsVisible: remainsVisibleWhenApplicationIsInactive)
     }
 }
 
 private struct HolidayCalendarPanelView: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @State private var selectedDate: Date?
+    @State private var selectedDate: Date? = Date.now
     @State private var focusedMonth = Self.firstDay(of: .now)
-    @State private var scrollMetrics = ThemedScrollMetrics()
+    @State private var anchorMonth = Self.firstDay(of: .now)
+    @State private var scrollRequest: ScrollRequest? = nil
+    @State private var isProgrammaticScrolling = false
+    @State private var isShowingYearPicker = false
+    @State private var isShowingMonthPicker = false
+    @State private var yearPickerBase: Int = Calendar(identifier: .gregorian).component(.year, from: .now)
+    @State private var todayAnchor: Date = Date.now
 
     private let calendar = Calendar(identifier: .gregorian)
-    // 预留足够的前后月份，避免点击月历边缘的相邻日期后找不到目标月份。
-    private let monthOffsets = Array(-18...18)
+    // 覆盖基准月份前后各 15 个月（共 31 个月），配合 anchorMonth 动态调整，可无缝跳转任意年份
+    private let monthOffsets = Array(-15...15)
 
     private var theme: ThemeDefinition { ThemeRegistry.shared.definition(for: themeStore.theme) }
-    private var currentMonth: Date { Self.firstDay(of: .now) }
+    private var holidayColors: HolidayColors { HolidayColors(theme: theme) }
+    private var currentMonth: Date { Self.firstDay(of: todayAnchor) }
     private var months: [Date] {
-        monthOffsets.compactMap { calendar.date(byAdding: .month, value: $0, to: currentMonth).map(Self.firstDay(of:)) }
+        monthOffsets.compactMap { calendar.date(byAdding: .month, value: $0, to: anchorMonth).map(Self.firstDay(of:)) }
     }
 
     var body: some View {
         ZStack {
             PanelThemeBackground(theme: theme, reduceTransparency: reduceTransparency, themeColorOpacity: 0.97)
-            VStack(spacing: 12) {
+            VStack(spacing: 14) {
+                Color.clear.frame(height: 24)
                 header
                 HStack(alignment: .top, spacing: 14) {
-                    GeometryReader { viewport in
+                    ScrollViewReader { proxy in
                         ZStack(alignment: .trailing) {
-                            ScrollViewReader { proxy in
-                                ScrollView(.vertical, showsIndicators: false) {
-                                    LazyVStack(spacing: 18) {
-                                        ForEach(months, id: \.self) { month in
-                                            monthSection(month, proxy: proxy).id(month)
+                            ScrollView(.vertical, showsIndicators: false) {
+                                LazyVStack(spacing: 16) {
+                                    ForEach(months, id: \.self) { month in
+                                        VStack(spacing: 0) {
+                                            Color.clear.frame(height: 4)
+                                            monthSection(month, proxy: proxy)
                                         }
-                                    }
-                                    .padding(.horizontal, 4)
-                                    .padding(.bottom, 20)
-                                    .background {
-                                        GeometryReader { geometry in
-                                            Color.clear.preference(
-                                                key: ThemedScrollContentMetricsPreferenceKey.self,
-                                                value: ThemedScrollContentMetrics(
-                                                    height: geometry.size.height,
-                                                    minY: geometry.frame(in: .named("holiday-calendar-scroll")).minY
+                                        .id(monthId(month))
+                                        .background {
+                                            GeometryReader { geo in
+                                                let frame = geo.frame(in: .named("holiday-calendar-scroll"))
+                                                Color.clear.preference(
+                                                    key: MonthPositionPreferenceKey.self,
+                                                    value: [MonthPosition(month: month, minY: frame.minY, maxY: frame.maxY)]
                                                 )
-                                            )
+                                            }
                                         }
                                     }
                                 }
-                                .coordinateSpace(name: "holiday-calendar-scroll")
-                                .onAppear { proxy.scrollTo(currentMonth, anchor: .top) }
-                                .onPreferenceChange(MonthSectionOffsetPreferenceKey.self) { offsets in
-                                    guard let nearest = offsets.min(by: { abs($0.value) < abs($1.value) })?.key else { return }
-                                    guard !calendar.isDate(focusedMonth, equalTo: nearest, toGranularity: .month) else { return }
-                                    focusedMonth = nearest
-                                }
-                                .onPreferenceChange(ThemedScrollContentMetricsPreferenceKey.self) { content in
-                                    scrollMetrics = ThemedScrollMetrics(
-                                        contentHeight: content.height,
-                                        viewportHeight: viewport.size.height,
-                                        offset: max(0, -content.minY)
-                                    )
-                                }
-                                .onReceive(NotificationCenter.default.publisher(for: .holidayCalendarScrollToMonth)) { notification in
-                                    guard let target = notification.object as? Date else { return }
-                                    withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(target, anchor: .top) }
+                                .padding(.horizontal, 4)
+                                .padding(.bottom, 24)
+                                .background {
+                                    GeometryReader { geometry in
+                                        let frame = geometry.frame(in: .named("holiday-calendar-scroll"))
+                                        Color.clear.preference(
+                                            key: CalendarScrollOffsetPreferenceKey.self,
+                                            value: CalendarScrollMetrics(
+                                                minY: frame.minY,
+                                                contentHeight: frame.height
+                                            )
+                                        )
+                                    }
                                 }
                             }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .coordinateSpace(name: "holiday-calendar-scroll")
+                            .scrollFadeMask(top: 8, bottom: 8)
+                            .onAppear {
+                                proxy.scrollTo(monthId(currentMonth), anchor: .top)
+                            }
+                            .onPreferenceChange(MonthPositionPreferenceKey.self) { positions in
+                                guard !isProgrammaticScrolling else { return }
+                                if let best = positions.first(where: { $0.minY >= -120 && $0.minY <= 180 }) {
+                                    if !calendar.isDate(focusedMonth, equalTo: best.month, toGranularity: .month) {
+                                        focusedMonth = best.month
+                                    }
+                                }
+                            }
+                            .onChange(of: scrollRequest) { _, newRequest in
+                                guard let newRequest else { return }
+                                let targetId = monthId(newRequest.month)
+                                isProgrammaticScrolling = true
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    proxy.scrollTo(targetId, anchor: .top)
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+                                    withAnimation(.easeOut(duration: 0.08)) {
+                                        proxy.scrollTo(targetId, anchor: .top)
+                                    }
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) {
+                                    isProgrammaticScrolling = false
+                                }
+                            }
 
-                            ThemedVerticalScrollBar(metrics: scrollMetrics, theme: theme)
+                            // 独立隔离、隐式显示的半透明主题滚动条
+                            ImplicitVerticalScrollBar(theme: theme)
                                 .padding(.trailing, 2)
-                        }
-                        .onAppear {
-                            scrollMetrics.viewportHeight = viewport.size.height
-                        }
-                        .onChange(of: viewport.size.height) { _, newHeight in
-                            scrollMetrics.viewportHeight = newHeight
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -131,204 +157,599 @@ private struct HolidayCalendarPanelView: View {
                     }
                 }
             }
-            .padding(20)
+            .padding(.horizontal, 24)
+            .padding(.top, 6)
+            .padding(.bottom, 20)
         }
         .frame(minWidth: 920, minHeight: 720)
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay { RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(theme.panel.edgeBorder.color, lineWidth: 1) }
+        .clipShape(RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous))
+        .preferredColorScheme(theme.preferredColorScheme)
+        .overlay { RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous).stroke(theme.panel.edgeBorder.color, lineWidth: 0.5) }
         .animation(.easeInOut(duration: 0.22), value: selectedDate)
-        .onChange(of: selectedDate) { _, newValue in
-            guard let newValue else { return }
-            // 选择相邻月份日期后，等状态更新完成再定位滚动容器，避免按钮
-            // 事件与 LazyVStack 布局同时发生时通知被当前布局吞掉。
-            let targetMonth = Self.firstDay(of: newValue)
-            focusedMonth = targetMonth
-            scrollTo(targetMonth)
-        }
         .ignoresSafeArea(.container, edges: .top)
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            todayAnchor = Date.now
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+            HolidayCalendarDataCache.shared.invalidateAll()
+            todayAnchor = Date.now
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            todayAnchor = Date.now
+        }
     }
 
     private var header: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(monthTitle(focusedMonth))
-                    .font(.system(size: 25, weight: .bold, design: .rounded))
-                    .foregroundStyle(theme.text.primary.color)
-                    .accessibilityIdentifier("holiday-calendar.month-title")
-                Text("向下滚动浏览月份 · 农历、国内假期与国际节日")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(theme.text.secondary.color)
-            }
-            Spacer()
-            Button("今天") { focusedMonth = currentMonth; selectedDate = .now; scrollTo(currentMonth) }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .semibold))
+        HStack(alignment: .center, spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    // 可点击编辑的年份
+                    Button {
+                        yearPickerBase = calendar.component(.year, from: focusedMonth)
+                        isShowingYearPicker.toggle()
+                        isShowingMonthPicker = false
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("\(calendar.component(.year, from: focusedMonth)) 年")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(theme.text.primary.color)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(theme.interactiveAccent.color)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(
+                            isShowingYearPicker
+                                ? theme.card.fill.color.opacity(0.85)
+                                : theme.card.fill.color.opacity(0.25),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(theme.card.border.color.opacity(0.4), lineWidth: 0.8)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $isShowingYearPicker, arrowEdge: .bottom) {
+                        yearPickerPopover
+                            .presentationBackground(.clear)
+                    }
+                    .help("点击选择年份")
+
+                    // 可点击编辑的月份
+                    Button {
+                        isShowingMonthPicker.toggle()
+                        isShowingYearPicker = false
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("\(calendar.component(.month, from: focusedMonth)) 月")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(theme.text.primary.color)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(theme.interactiveAccent.color)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(
+                            isShowingMonthPicker
+                                ? theme.card.fill.color.opacity(0.85)
+                                : theme.card.fill.color.opacity(0.25),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(theme.card.border.color.opacity(0.4), lineWidth: 0.8)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $isShowingMonthPicker, arrowEdge: .bottom) {
+                        monthPickerPopover
+                            .presentationBackground(.clear)
+                    }
+                    .help("点击选择月份")
+
+                    if calendar.isDate(focusedMonth, equalTo: currentMonth, toGranularity: .month) {
+                        Text("当月")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(theme.interactiveAccent.color)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(theme.interactiveAccent.color.opacity(0.12), in: Capsule())
+                            .overlay(Capsule().stroke(theme.interactiveAccent.color.opacity(0.28), lineWidth: 0.8))
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("holiday-calendar.month-title")
+                .accessibilityLabel(monthTitle(focusedMonth))
+
+                // 核心：醒目且高级的当前真实日期看板
+                HStack(spacing: 6) {
+                    Image(systemName: "calendar.badge.clock")
+                        .font(.system(size: 11, weight: .medium))
+                    Text("今天是 \(numericDateText(todayAnchor)) \(weekdayText(todayAnchor)) · 农历\(fullLunarText(for: todayAnchor))")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
                 .foregroundStyle(theme.interactiveAccent.color)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3.5)
+                .background(theme.interactiveAccent.color.opacity(0.08), in: Capsule())
+                .overlay(Capsule().stroke(theme.interactiveAccent.color.opacity(0.20), lineWidth: 0.8))
+            }
+
+            Spacer()
+
+            Button {
+                // 回到当前的实时系统时间（真实今天）
+                let realToday = Date.now
+                let realThisMonth = Self.firstDay(of: realToday)
+                isProgrammaticScrolling = true
+                focusedMonth = realThisMonth
+                selectedDate = realToday
+                if !months.contains(where: { calendar.isDate($0, equalTo: realThisMonth, toGranularity: .month) }) {
+                    anchorMonth = realThisMonth
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    scrollRequest = ScrollRequest(month: realThisMonth)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "circle.circle.fill")
+                        .font(.system(size: 10, weight: .bold))
+                    Text("今天")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(theme.interactiveAccent.color)
+                .padding(.horizontal, 11)
                 .frame(height: 30)
                 .background(theme.interactiveAccent.color.opacity(0.12), in: Capsule())
-            HStack(spacing: 4) {
+                .overlay(Capsule().stroke(theme.interactiveAccent.color.opacity(0.30), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("t", modifiers: .command)
+            .help("回到今天当前时间 (⌘T)")
+
+            HStack(spacing: 3) {
                 monthStep(symbol: "chevron.left", amount: -1)
                 monthStep(symbol: "chevron.right", amount: 1)
             }
             .padding(3)
-            .background(theme.card.fill.color.opacity(0.72), in: Capsule())
+            .background(theme.card.fill.color.opacity(0.70), in: Capsule())
+            .overlay(Capsule().stroke(theme.card.border.color.opacity(0.35), lineWidth: 0.8))
+        }
+    }
+
+    private var yearPickerPopover: some View {
+        let currentFocusYear = calendar.component(.year, from: focusedMonth)
+        let availableYears = Array((yearPickerBase - 4)...(yearPickerBase + 4))
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("选择年份")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(theme.text.primary.color)
+                Spacer()
+                HStack(spacing: 4) {
+                    Button {
+                        yearPickerBase -= 9
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10, weight: .bold))
+                            .frame(width: 22, height: 22)
+                            .foregroundStyle(theme.interactiveAccent.color)
+                            .background(theme.card.fill.color.opacity(0.5), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("前一组年份")
+
+                    Button {
+                        yearPickerBase += 9
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .frame(width: 22, height: 22)
+                            .foregroundStyle(theme.interactiveAccent.color)
+                            .background(theme.card.fill.color.opacity(0.5), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("后一组年份")
+                }
+            }
+            .padding(.horizontal, 2)
+
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                ForEach(availableYears, id: \.self) { y in
+                    let isCurrent = y == currentFocusYear
+                    Button {
+                        isShowingYearPicker = false
+                        jumpTo(year: y, month: calendar.component(.month, from: focusedMonth))
+                    } label: {
+                        Text("\(y)年")
+                            .font(.system(size: 12, weight: isCurrent ? .bold : .medium))
+                            .foregroundStyle(isCurrent ? Color.white : theme.text.primary.color)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(
+                                isCurrent
+                                    ? theme.interactiveAccent.color
+                                    : theme.card.fill.color.opacity(0.5),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(isCurrent ? Color.clear : theme.card.border.color.opacity(0.3), lineWidth: 0.8)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 230)
+        .background(theme.panel.fallback.color, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(theme.card.border.color.opacity(0.4), lineWidth: 1))
+    }
+
+    private var monthPickerPopover: some View {
+        let currentFocusMonth = calendar.component(.month, from: focusedMonth)
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("选择月份")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(theme.text.primary.color)
+                .padding(.horizontal, 2)
+
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
+                ForEach(1...12, id: \.self) { m in
+                    let isCurrent = m == currentFocusMonth
+                    Button {
+                        isShowingMonthPicker = false
+                        jumpTo(year: calendar.component(.year, from: focusedMonth), month: m)
+                    } label: {
+                        Text("\(m)月")
+                            .font(.system(size: 12, weight: isCurrent ? .bold : .medium))
+                            .foregroundStyle(isCurrent ? Color.white : theme.text.primary.color)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(
+                                isCurrent
+                                    ? theme.interactiveAccent.color
+                                    : theme.card.fill.color.opacity(0.5),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(isCurrent ? Color.clear : theme.card.border.color.opacity(0.3), lineWidth: 0.8)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 230)
+        .background(theme.panel.fallback.color, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(theme.card.border.color.opacity(0.4), lineWidth: 1))
+    }
+
+    private func jumpTo(year: Int, month: Int) {
+        var comps = DateComponents()
+        comps.year = year
+        comps.month = month
+        comps.day = 1
+        guard let target = calendar.date(from: comps) else { return }
+        let normalized = Self.firstDay(of: target)
+        isProgrammaticScrolling = true
+        focusedMonth = normalized
+
+        // 若目标月份超出了当前预加载区间，动态调整基准月份，确保必定存在目标视图
+        if !months.contains(where: { calendar.isDate($0, equalTo: normalized, toGranularity: .month) }) {
+            anchorMonth = normalized
+        }
+
+        // 等待 Popover 完全关闭后再执行精准定位滚动，避免动画被打断
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            scrollRequest = ScrollRequest(month: normalized)
         }
     }
 
     private func monthSection(_ month: Date, proxy: ScrollViewProxy) -> some View {
-        let entries = HolidayCalendar.entries(for: calendar.component(.year, from: month), calendar: calendar)
+        let year = calendar.component(.year, from: month)
+        let entries = HolidayCalendarDataCache.shared.entries(for: year)
         return VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(monthTitle(month))
-                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                    .font(.system(size: 16.5, weight: .bold))
                     .foregroundStyle(theme.text.primary.color)
                 if calendar.isDate(month, equalTo: currentMonth, toGranularity: .month) {
-                    Text("本月")
-                        .font(.system(size: 9, weight: .bold))
+                    Text("当前月份")
+                        .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(theme.interactiveAccent.color)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
                         .background(theme.interactiveAccent.color.opacity(0.12), in: Capsule())
+                        .overlay(Capsule().stroke(theme.interactiveAccent.color.opacity(0.25), lineWidth: 0.8))
                 }
                 Spacer()
                 let monthly = entries.filter { calendar.isDate($0.date, equalTo: month, toGranularity: .month) }
                 if !monthly.isEmpty {
                     Text(monthly.map(localizedHolidayName).uniqued().joined(separator: " · "))
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(theme.interactiveAccent.color)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.interactiveAccent.color.opacity(0.9))
                         .lineLimit(1)
                 }
             }
+            .frame(height: 26)
+
             weekdayHeader
-            LazyVGrid(columns: gridColumns, spacing: 4) {
+                .frame(height: 18)
+
+            LazyVGrid(columns: gridColumns, spacing: 5) {
                 ForEach(gridDays(for: month), id: \.self) { date in
-                    dayCell(date, month: month, entries: entries, proxy: proxy)
-                }
-            }
-            .padding(8)
-            .background(theme.card.fill.color.opacity(0.34), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(theme.card.border.color.opacity(0.45), lineWidth: 1) }
-            .background {
-                GeometryReader { geometry in
-                    Color.clear.preference(
-                        key: MonthSectionOffsetPreferenceKey.self,
-                        value: [month: geometry.frame(in: .named("holiday-calendar-scroll")).minY]
-                    )
+                    dayCell(date, month: month, proxy: proxy)
                 }
             }
         }
+        .padding(10)
+        .background(theme.card.fill.color.opacity(0.50), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(theme.card.border.color.opacity(0.40), lineWidth: 0.8) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("holiday-calendar.month-section.\(calendar.component(.year, from: month))-\(calendar.component(.month, from: month))")
     }
 
     private var weekdayHeader: some View {
-        LazyVGrid(columns: gridColumns, spacing: 4) {
+        LazyVGrid(columns: gridColumns, spacing: 5) {
             ForEach(["周日", "周一", "周二", "周三", "周四", "周五", "周六"], id: \.self) { day in
+                let isWeekend = day == "周日" || day == "周六"
                 Text(day)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(day == "周日" || day == "周六" ? theme.interactiveAccent.color : theme.text.secondary.color)
+                    .font(.system(size: 10.5, weight: isWeekend ? .semibold : .medium))
+                    .foregroundStyle(isWeekend ? holidayColors.weekendText : theme.text.secondary.color)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.leading, 8)
             }
         }
     }
 
-    private func dayCell(_ date: Date, month: Date, entries: [HolidayEntry], proxy: ScrollViewProxy) -> some View {
+    @ViewBuilder
+    private func dayCell(_ date: Date, month: Date, proxy: ScrollViewProxy) -> some View {
         let isCurrentMonth = calendar.isDate(date, equalTo: month, toGranularity: .month)
-        let isToday = calendar.isDateInToday(date)
-        let isSelected = selectedDate.map { calendar.isDate($0, inSameDayAs: date) } ?? false
-        let matches = entriesForDay(date)
-        return Button {
-            selectedDate = date
-            let targetMonth = Self.firstDay(of: date)
-            focusedMonth = targetMonth
-            // 月历网格会展示前后月份的相邻日期。点击这些日期时，必须同步把
-            // 连续滚动列表定位到真实所属月份，否则标题会被当前可见月份覆盖。
-            if !calendar.isDate(targetMonth, equalTo: month, toGranularity: .month) {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    proxy.scrollTo(targetMonth, anchor: .top)
+        if !isCurrentMonth {
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: 74)
+        } else {
+            let dayEntries = HolidayCalendarDataCache.shared.entriesForDay(date)
+            CalendarDayCell(
+                date: date,
+                isToday: calendar.isDate(date, inSameDayAs: todayAnchor),
+                isSelected: selectedDate.map { calendar.isDate($0, inSameDayAs: date) } ?? false,
+                matches: dayEntries,
+                lunarInfo: HolidayCalendarDataCache.shared.lunarInfo(for: date),
+                theme: theme,
+                accessibilityLabel: dayAccessibilityLabel(date, matches: dayEntries),
+                onSelect: {
+                    selectedDate = date
+                    let targetMonth = Self.firstDay(of: date)
+                    isProgrammaticScrolling = true
+                    focusedMonth = targetMonth
+                    if !calendar.isDate(targetMonth, equalTo: month, toGranularity: .month) {
+                        scrollRequest = ScrollRequest(month: targetMonth)
+                    }
                 }
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 4) {
-                    Text("\(calendar.component(.day, from: date))")
-                        .font(.system(size: 13, weight: isToday || isSelected ? .bold : .semibold, design: .rounded))
-                        .foregroundStyle(isToday ? Color.white : isSelected ? theme.interactiveAccent.color : theme.text.primary.color)
-                        .frame(width: 25, height: 25)
-                        .background(isToday ? theme.interactiveAccent.color : Color.clear, in: Circle())
-                    Spacer(minLength: 2)
-                    Text(lunarText(for: date)).font(.system(size: 9, weight: .medium)).foregroundStyle(theme.text.weak.color)
-                }
-                ForEach(matches.prefix(2)) { entry in
-                    Text(shortHolidayName(entry))
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(color(for: entry.kind))
-                        .lineLimit(1)
-                        .padding(.horizontal, 6)
-                        .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
-                        .background(color(for: entry.kind).opacity(0.28), in: Capsule())
-                }
-                if matches.isEmpty { Spacer(minLength: 18) }
-            }
-            .padding(7)
-            .frame(maxWidth: .infinity, minHeight: 72, alignment: .topLeading)
-            .background(isSelected ? theme.interactiveAccent.color.opacity(0.12) : theme.card.fill.color.opacity(isCurrentMonth ? 0.48 : 0.18), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(isSelected ? theme.interactiveAccent.color.opacity(0.5) : theme.card.border.color.opacity(0.35), lineWidth: 1) }
-            .opacity(isCurrentMonth ? 1 : 0.42)
+            )
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(dayAccessibilityLabel(date, matches: matches))
     }
 
     private func selectedDayPanel(_ date: Date) -> some View {
-        let matches = entriesForDay(date)
+        let matches = HolidayCalendarDataCache.shared.entriesForDay(date)
+        let isToday = calendar.isDateInToday(date)
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("当天详情").font(.system(size: 12, weight: .semibold)).foregroundStyle(theme.text.secondary.color)
+                HStack(spacing: 4) {
+                    Image(systemName: isToday ? "clock.badge.checkmark" : "calendar")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("当天详情")
+                        .font(.system(size: 12.5, weight: .bold))
+                }
+                .foregroundStyle(isToday ? theme.interactiveAccent.color : theme.text.secondary.color)
+
+                if isToday {
+                    Text("今天")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(theme.interactiveAccent.color)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.interactiveAccent.color.opacity(0.12), in: Capsule())
+                }
+
                 Spacer()
                 iconButton(symbol: "xmark", label: "关闭日期详情") { selectedDate = nil }
             }
-            Text("\(calendar.component(.day, from: date))").font(.system(size: 48, weight: .light, design: .rounded)).foregroundStyle(theme.text.primary.color)
-            Text(numericDateText(date)).font(.system(size: 14, weight: .semibold)).foregroundStyle(theme.text.primary.color)
-            Text("\(weekdayText(date)) · 农历\(fullLunarText(for: date))").font(.system(size: 11, weight: .medium)).foregroundStyle(theme.text.secondary.color)
-            Rectangle().fill(theme.card.border.color.opacity(0.65)).frame(height: 1)
-            Text("节假日").font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.text.secondary.color)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(calendar.component(.day, from: date))")
+                    .font(.system(size: 48, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(isToday ? theme.interactiveAccent.color : theme.text.primary.color)
+
+                Text(numericDateText(date))
+                    .font(.system(size: 14, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(theme.text.primary.color)
+
+                Text("\(weekdayText(date)) · 农历\(fullLunarText(for: date))")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(theme.text.secondary.color)
+            }
+
+            Rectangle()
+                .fill(theme.card.border.color.opacity(0.50))
+                .frame(height: 1)
+
+            Text("节假日与日程安排")
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundStyle(theme.text.secondary.color)
+
             if matches.isEmpty {
-                Label("当天没有节假日安排", systemImage: "calendar").font(.system(size: 11, weight: .medium)).foregroundStyle(theme.text.weak.color)
+                VStack(spacing: 6) {
+                    Label("当天没有法定节假日或调休", systemImage: "calendar")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.text.secondary.color)
+                }
+                .padding(.vertical, 6)
             } else {
-                ForEach(matches) { entry in
-                    HStack(alignment: .top, spacing: 9) {
-                        RoundedRectangle(cornerRadius: 2).fill(color(for: entry.kind)).frame(width: 5, height: 34)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(localizedHolidayName(entry)).font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.text.primary.color)
-                            Text(kindTitle(entry.kind)).font(.system(size: 9.5, weight: .medium)).foregroundStyle(theme.text.secondary.color)
+                VStack(spacing: 8) {
+                    ForEach(matches) { entry in
+                        let badge = holidayBadgeInfo(for: entry.kind)
+                        HStack(alignment: .top, spacing: 10) {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(badge.text)
+                                .frame(width: 3, height: 36)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text(localizedHolidayName(entry))
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundStyle(theme.text.primary.color)
+                                    Text(badge.badgeText)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(badge.text)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(badge.background, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(badge.border, lineWidth: 0.6))
+                                }
+                                Text(kindTitle(entry.kind))
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(theme.text.secondary.color)
+                            }
+                            Spacer()
                         }
+                        .padding(8)
+                        .background(badge.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(badge.border, lineWidth: 0.6))
                     }
                 }
             }
+
+            monthAgenda(for: date)
+
             Spacer()
-            Text(sourceCaption(for: date)).font(.system(size: 9, weight: .medium)).foregroundStyle(theme.text.weak.color)
+            Text(sourceCaption(for: date))
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(theme.text.weak.color)
         }
-        .padding(17)
-        .frame(width: 244)
+        .padding(18)
+        .frame(width: 250)
         .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(theme.card.fill.color.opacity(0.7), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+        .background(theme.card.fill.color.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(theme.card.border.color.opacity(0.45), lineWidth: 0.8) }
+    }
+
+    /// 当月的节假日与调休概览（同名条目只显示起始日）。
+    @ViewBuilder
+    private func monthAgenda(for date: Date) -> some View {
+        let rows = monthAgendaRows(for: date)
+        if !rows.isEmpty {
+            Rectangle()
+                .fill(theme.card.border.color.opacity(0.50))
+                .frame(height: 1)
+            Text("本月安排")
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundStyle(theme.text.secondary.color)
+            VStack(spacing: 6) {
+                ForEach(rows) { row in
+                    let badge = holidayBadgeInfo(for: row.entry.kind)
+                    Button {
+                        selectedDate = row.entry.date
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(row.dateText)
+                                .font(.system(size: 11, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(theme.text.secondary.color)
+                                .frame(width: 44, alignment: .leading)
+                            Text(localizedHolidayName(row.entry))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(theme.text.primary.color)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(badge.badgeText)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(badge.text)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(badge.background, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func monthAgendaRows(for date: Date) -> [MonthAgendaRow] {
+        guard let days = calendar.range(of: .day, in: .month, for: date),
+              let first = calendar.date(from: calendar.dateComponents([.year, .month], from: date)) else { return [] }
+        var seen = Set<String>()
+        var rows: [MonthAgendaRow] = []
+        for offset in 0..<days.count {
+            guard let day = calendar.date(byAdding: .day, value: offset, to: first) else { continue }
+            for entry in HolidayCalendarDataCache.shared.entriesForDay(day) {
+                let key = "\(entry.name)-\(entry.kind)"
+                guard seen.insert(key).inserted else { continue }
+                let text = "\(calendar.component(.month, from: day))/\(calendar.component(.day, from: day))"
+                rows.append(MonthAgendaRow(entry: entry, dateText: text))
+            }
+        }
+        return Array(rows.prefix(6))
+    }
+
+    private func holidayBadgeInfo(for kind: HolidayKind) -> (text: Color, background: Color, border: Color, badgeText: String) {
+        switch kind {
+        case .chinaOfficial:
+            return (
+                text: holidayColors.officialRed,
+                background: holidayColors.officialRedBg,
+                border: holidayColors.officialRedBorder,
+                badgeText: "休"
+            )
+        case .chinaWorkday:
+            return (
+                text: holidayColors.workdayAmber,
+                background: holidayColors.workdayAmberBg,
+                border: holidayColors.workdayAmberBorder,
+                badgeText: "班"
+            )
+        case .international:
+            return (
+                text: theme.interactiveAccent.color,
+                background: theme.interactiveAccent.color.opacity(0.10),
+                border: theme.interactiveAccent.color.opacity(0.24),
+                badgeText: "节"
+            )
+        }
     }
 
     private var gridColumns: [GridItem] { Array(repeating: GridItem(.flexible(), spacing: 4), count: 7) }
 
     private func gridDays(for month: Date) -> [Date] {
         let weekdayOffset = calendar.component(.weekday, from: month) - 1
+        let totalCells = 42
         let start = calendar.date(byAdding: .day, value: -weekdayOffset, to: month) ?? month
-        return (0..<42).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
+        return (0..<totalCells).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
     }
 
     private func monthTitle(_ date: Date) -> String { "\(calendar.component(.year, from: date)) 年 \(calendar.component(.month, from: date)) 月" }
+    private func monthId(_ date: Date) -> String {
+        let year = calendar.component(.year, from: date)
+        let month = calendar.component(.month, from: date)
+        return String(format: "%04d-%02d", year, month)
+    }
     private func sourceCaption(for date: Date) -> String {
         switch calendar.component(.year, from: date) {
-        case ...2026: "国内节假日数据 · 调休以官方公告为准"
+        case 2026: "国内节假日数据 · 调休以官方公告为准"
         case 2027: "2027 预览节日 · 放假与调休以官方公告为准"
         default: "仅显示基础节日，不代表官方调休"
         }
@@ -337,34 +758,46 @@ private struct HolidayCalendarPanelView: View {
     private func monthStep(symbol: String, amount: Int) -> some View {
         Button {
             let target = calendar.date(byAdding: .month, value: amount, to: focusedMonth).map(Self.firstDay(of:)) ?? focusedMonth
+            isProgrammaticScrolling = true
             focusedMonth = target
-            scrollTo(target)
-        } label: { Image(systemName: symbol).font(.system(size: 10, weight: .bold)).frame(width: 27, height: 27) }
-            .buttonStyle(.plain)
-            .foregroundStyle(theme.interactiveAccent.color)
-            .background(theme.interactiveAccent.color.opacity(0.10), in: Circle())
-            .accessibilityLabel(amount < 0 ? "上个月" : "下个月")
-    }
-
-    private func scrollTo(_ month: Date) {
-        // 通过通知让当前 ScrollViewReader 在下一次布局时定位；按钮和“今天”均保持可用。
-        NotificationCenter.default.post(name: .holidayCalendarScrollToMonth, object: month)
+            if !months.contains(where: { calendar.isDate($0, equalTo: target, toGranularity: .month) }) {
+                anchorMonth = target
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                scrollRequest = ScrollRequest(month: target)
+            }
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(theme.interactiveAccent.color)
+                .frame(width: 26, height: 26)
+                .background(theme.interactiveAccent.color.opacity(0.10), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut(amount < 0 ? "[" : "]", modifiers: .command)
+        .accessibilityLabel(amount < 0 ? "上个月 (⌘[)" : "下个月 (⌘])")
+        .help(amount < 0 ? "上个月 (⌘[)" : "下个月 (⌘])")
     }
 
     private func iconButton(symbol: String, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Image(systemName: symbol).font(.system(size: 10.5, weight: .bold)).frame(width: 29, height: 29) }
-            .buttonStyle(.plain)
-            .foregroundStyle(theme.interactiveAccent.color)
-            .background(theme.interactiveAccent.color.opacity(0.10), in: Circle())
-            .accessibilityLabel(label)
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(theme.interactiveAccent.color)
+                .frame(width: 28, height: 28)
+                .background(theme.interactiveAccent.color.opacity(0.12), in: Circle())
+                .overlay(Circle().stroke(theme.interactiveAccent.color.opacity(0.25), lineWidth: 0.8))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .help(label)
     }
 
-    private func entriesForDay(_ date: Date) -> [HolidayEntry] { HolidayCalendar.entries(for: calendar.component(.year, from: date), calendar: calendar).filter { calendar.isDate($0.date, inSameDayAs: date) } }
-    private func lunarText(for date: Date) -> String { let c = lunarComponents(date); guard let m = c.month, let d = c.day else { return "" }; return d == 1 ? lunarMonthName(m, isLeap: c.isLeapMonth ?? false) : lunarDayName(d) }
-    private func fullLunarText(for date: Date) -> String { let c = lunarComponents(date); guard let m = c.month, let d = c.day else { return "" }; return lunarMonthName(m, isLeap: c.isLeapMonth ?? false) + lunarDayName(d) }
-    private func lunarComponents(_ date: Date) -> DateComponents { Calendar(identifier: .chinese).dateComponents([.month, .day, .isLeapMonth], from: date) }
-    private func lunarMonthName(_ month: Int, isLeap: Bool) -> String { let names = ["正月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "冬月", "腊月"]; guard names.indices.contains(month - 1) else { return "" }; return (isLeap ? "闰" : "") + names[month - 1] }
-    private func lunarDayName(_ day: Int) -> String { let names = ["初一", "初二", "初三", "初四", "初五", "初六", "初七", "初八", "初九", "初十", "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十", "廿一", "廿二", "廿三", "廿四", "廿五", "廿六", "廿七", "廿八", "廿九", "三十"]; guard names.indices.contains(day - 1) else { return "" }; return names[day - 1] }
+    private func fullLunarText(for date: Date) -> String {
+        HolidayCalendarDataCache.shared.lunarInfo(for: date).fullText
+    }
     private func shortHolidayName(_ entry: HolidayEntry) -> String { entry.kind == .chinaWorkday ? "调休上班" : localizedHolidayName(entry).replacingOccurrences(of: "假期", with: "") }
     private func localizedHolidayName(_ entry: HolidayEntry) -> String { ["New Year's Day": "元旦", "Valentine's Day": "情人节", "International Women's Day": "国际妇女节", "Earth Day": "世界地球日", "International Children's Day": "国际儿童节", "Halloween": "万圣节", "Christmas Day": "圣诞节"][entry.name] ?? entry.name }
     private func numericDateText(_ date: Date) -> String { "\(calendar.component(.year, from: date)) 年 \(calendar.component(.month, from: date)) 月 \(calendar.component(.day, from: date)) 日" }
@@ -375,16 +808,310 @@ private struct HolidayCalendarPanelView: View {
     private static func firstDay(of date: Date) -> Date { Calendar(identifier: .gregorian).date(from: Calendar(identifier: .gregorian).dateComponents([.year, .month], from: date)) ?? date }
 }
 
-private extension Notification.Name {
-    static let holidayCalendarScrollToMonth = Notification.Name("me.touch.holiday-calendar.scroll-to-month")
+/// 独立的单日卡片子视图：结构紧凑，消除编译时类型推导瓶颈，并提升滚动渲染性能
+private struct CalendarDayCell: View {
+    let date: Date
+    let isToday: Bool
+    let isSelected: Bool
+    let matches: [HolidayEntry]
+    let lunarInfo: (text: String, isFirstDay: Bool, fullText: String)
+    let theme: ThemeDefinition
+    private var holidayColors: HolidayColors { HolidayColors(theme: theme) }
+    let accessibilityLabel: String
+    let onSelect: () -> Void
+
+    private let calendar = Calendar(identifier: .gregorian)
+
+    var body: some View {
+        Button(action: onSelect) {
+            VStack(alignment: .leading, spacing: 3) {
+                topRow
+                holidayBadges
+            }
+            .padding(6.5)
+            .frame(maxWidth: .infinity)
+            .frame(height: 74, alignment: .topLeading)
+            .background(backgroundFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(borderStroke, lineWidth: isToday ? 1.2 : 0.8)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    private var topRow: some View {
+        HStack(spacing: 3) {
+            Text("\(calendar.component(.day, from: date))")
+                .font(.system(size: 13.5, weight: isToday ? .bold : isSelected ? .bold : .semibold))
+                .monospacedDigit()
+                .foregroundStyle(isToday ? Color.white : theme.text.primary.color)
+                .frame(width: 24, height: 24)
+                .background(isToday ? theme.interactiveAccent.color : Color.clear, in: Circle())
+
+            Spacer(minLength: 2)
+
+            Text(lunarInfo.text)
+                .font(.system(size: 10, weight: lunarInfo.isFirstDay ? .bold : .medium))
+                .foregroundStyle(lunarInfo.isFirstDay ? theme.interactiveAccent.color : theme.text.secondary.color.opacity(0.85))
+        }
+    }
+
+    private var holidayBadges: some View {
+        let prefixEntries = Array(matches.prefix(2))
+        return VStack(alignment: .leading, spacing: 2) {
+            ForEach(prefixEntries) { entry in
+                badgeItem(entry)
+            }
+            if matches.isEmpty {
+                Color.clear.frame(height: 16)
+            }
+        }
+        .frame(height: 34, alignment: .top)
+    }
+
+    private func badgeItem(_ entry: HolidayEntry) -> some View {
+        let badge = badgeInfo(for: entry.kind)
+        let name = entry.kind == .chinaWorkday ? "调休上班" : localizedHolidayName(entry).replacingOccurrences(of: "假期", with: "")
+        return HStack(spacing: 3) {
+            Text(badge.badgeText)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(badge.text)
+                .padding(.horizontal, 3.5)
+                .padding(.vertical, 0.5)
+                .background(badge.background, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(badge.border, lineWidth: 0.6))
+
+            Text(name)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(badge.text)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: 16)
+        .background(badge.background, in: Capsule())
+        .overlay(Capsule().stroke(badge.border, lineWidth: 0.6))
+    }
+
+    private var backgroundFill: Color {
+        if isToday { return theme.interactiveAccent.color.opacity(0.08) }
+        if isSelected { return theme.interactiveAccent.color.opacity(0.14) }
+        return theme.card.fill.color.opacity(0.50)
+    }
+
+    private var borderStroke: Color {
+        if isToday { return theme.interactiveAccent.color.opacity(0.5) }
+        if isSelected { return theme.interactiveAccent.color.opacity(0.6) }
+        return theme.card.border.color.opacity(0.35)
+    }
+
+    private func localizedHolidayName(_ entry: HolidayEntry) -> String {
+        ["New Year's Day": "元旦", "Valentine's Day": "情人节", "International Women's Day": "国际妇女节", "Earth Day": "世界地球日", "International Children's Day": "国际儿童节", "Halloween": "万圣节", "Christmas Day": "圣诞节"][entry.name] ?? entry.name
+    }
+
+    private func badgeInfo(for kind: HolidayKind) -> (text: Color, background: Color, border: Color, badgeText: String) {
+        switch kind {
+        case .chinaOfficial:
+            return (text: holidayColors.officialRed, background: holidayColors.officialRedBg, border: holidayColors.officialRedBorder, badgeText: "休")
+        case .chinaWorkday:
+            return (text: holidayColors.workdayAmber, background: holidayColors.workdayAmberBg, border: holidayColors.workdayAmberBorder, badgeText: "班")
+        case .international:
+            return (text: theme.interactiveAccent.color, background: theme.interactiveAccent.color.opacity(0.10), border: theme.interactiveAccent.color.opacity(0.24), badgeText: "节")
+        }
+    }
 }
 
-private struct MonthSectionOffsetPreferenceKey: PreferenceKey {
-    static let defaultValue: [Date: CGFloat] = [:]
+/// 独立的隐式垂直滚动条：平日透明隐藏，滚动或悬停时平滑淡入，停止后平滑淡出隐匿
+private struct ImplicitVerticalScrollBar: View {
+    let theme: ThemeDefinition
+    @State private var isVisible = false
+    @State private var isHovered = false
+    @State private var hideTask: Task<Void, Never>? = nil
+    @State private var metrics = CalendarScrollMetrics(minY: 0, contentHeight: 0)
 
-    static func reduce(value: inout [Date: CGFloat], nextValue: () -> [Date: CGFloat]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    var body: some View {
+        GeometryReader { viewport in
+            let viewHeight = viewport.size.height
+            let contentHeight = max(metrics.contentHeight, viewHeight * 4.0)
+            let thumbHeight = max(36, viewHeight * (viewHeight / max(1, contentHeight)))
+            let maxTravel = max(0, viewHeight - thumbHeight)
+            let scrollProgress = max(0, min(1, (-metrics.minY) / max(1, contentHeight - viewHeight)))
+            let thumbOffset = scrollProgress * maxTravel
+
+            ZStack(alignment: .topTrailing) {
+                // 响应悬停区域
+                Color.clear
+                    .frame(width: 14)
+                    .contentShape(Rectangle())
+                    .onHover { hovering in
+                        isHovered = hovering
+                        updateVisibility(forceShow: hovering)
+                    }
+
+                // 隐式毛玻璃胶囊滑块
+                Capsule()
+                    .fill(theme.interactiveAccent.color.opacity(isHovered ? 0.75 : 0.45))
+                    .frame(width: isHovered ? 5.5 : 4, height: thumbHeight)
+                    .offset(y: thumbOffset)
+                    .opacity(isVisible || isHovered ? 1.0 : 0.0)
+                    .animation(.easeInOut(duration: 0.22), value: isVisible || isHovered)
+                    .animation(.easeInOut(duration: 0.15), value: isHovered)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        }
+        .frame(width: 14)
+        .onPreferenceChange(CalendarScrollOffsetPreferenceKey.self) { newMetrics in
+            let moved = abs(newMetrics.minY - metrics.minY) > 0.5
+            let resized = abs(newMetrics.contentHeight - metrics.contentHeight) > 1
+            guard moved || resized else { return }
+            metrics = newMetrics
+            if moved {
+                updateVisibility(forceShow: false)
+            }
+        }
     }
+
+    private func updateVisibility(forceShow: Bool) {
+        hideTask?.cancel()
+        if forceShow {
+            isVisible = true
+            return
+        }
+        isVisible = true
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: 750_000_000)
+            guard !Task.isCancelled else { return }
+            if !isHovered {
+                withAnimation(.easeOut(duration: 0.35)) {
+                    isVisible = false
+                }
+            }
+        }
+    }
+}
+
+private struct CalendarScrollMetrics: Equatable {
+    let minY: CGFloat
+    let contentHeight: CGFloat
+}
+
+private struct CalendarScrollOffsetPreferenceKey: PreferenceKey {
+    static let defaultValue = CalendarScrollMetrics(minY: 0, contentHeight: 0)
+    static func reduce(value: inout CalendarScrollMetrics, nextValue: () -> CalendarScrollMetrics) {
+        value = nextValue()
+    }
+}
+
+private struct MonthPosition: Equatable {
+    let month: Date
+    let minY: CGFloat
+    let maxY: CGFloat
+}
+
+private struct MonthPositionPreferenceKey: PreferenceKey {
+    static let defaultValue: [MonthPosition] = []
+    static func reduce(value: inout [MonthPosition], nextValue: () -> [MonthPosition]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+private struct ScrollRequest: Equatable {
+    let id = UUID()
+    let month: Date
+}
+
+@MainActor
+private final class HolidayCalendarDataCache {
+    static let shared = HolidayCalendarDataCache()
+    private var gregorian: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        return calendar
+    }()
+    private var chinese: Calendar = {
+        var calendar = Calendar(identifier: .chinese)
+        calendar.timeZone = .autoupdatingCurrent
+        return calendar
+    }()
+
+    private var lunarCache: [Date: (text: String, isFirstDay: Bool, fullText: String)] = [:]
+    private var entriesByYearCache: [Int: [HolidayEntry]] = [:]
+    private var dayEntriesCache: [Date: [HolidayEntry]] = [:]
+
+    func invalidateAll() {
+        lunarCache.removeAll()
+        entriesByYearCache.removeAll()
+        dayEntriesCache.removeAll()
+    }
+
+    func lunarInfo(for date: Date) -> (text: String, isFirstDay: Bool, fullText: String) {
+        let start = gregorian.startOfDay(for: date)
+        if let cached = lunarCache[start] { return cached }
+        let comps = chinese.dateComponents([.month, .day, .isLeapMonth], from: start)
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        let isLeap = comps.isLeapMonth ?? false
+        let mName = lunarMonthName(m, isLeap: isLeap)
+        let dName = lunarDayName(d)
+        let text = d == 1 ? mName : dName
+        let isFirstDay = d == 1
+        let full = mName + dName
+        let result = (text: text, isFirstDay: isFirstDay, fullText: full)
+        lunarCache[start] = result
+        return result
+    }
+
+    func entries(for year: Int) -> [HolidayEntry] {
+        if let cached = entriesByYearCache[year] { return cached }
+        let list = HolidayCalendar.entries(for: year, calendar: gregorian)
+        entriesByYearCache[year] = list
+        return list
+    }
+
+    func entriesForDay(_ date: Date) -> [HolidayEntry] {
+        let start = gregorian.startOfDay(for: date)
+        if let cached = dayEntriesCache[start] { return cached }
+        let year = gregorian.component(.year, from: start)
+        let all = entries(for: year)
+        let matches = all.filter { gregorian.isDate($0.date, inSameDayAs: start) }
+        dayEntriesCache[start] = matches
+        return matches
+    }
+
+    private func lunarMonthName(_ month: Int, isLeap: Bool) -> String {
+        let names = ["正月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "冬月", "腊月"]
+        guard names.indices.contains(month - 1) else { return "" }
+        return (isLeap ? "闰" : "") + names[month - 1]
+    }
+
+    private func lunarDayName(_ day: Int) -> String {
+        let names = ["初一", "初二", "初三", "初四", "初五", "初六", "初七", "初八", "初九", "初十", "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十", "廿一", "廿二", "廿三", "廿四", "廿五", "廿六", "廿七", "廿八", "廿九", "三十"]
+        guard names.indices.contains(day - 1) else { return "" }
+        return names[day - 1]
+    }
+}
+
+private struct MonthAgendaRow: Identifiable {
+    let entry: HolidayEntry
+    let dateText: String
+    var id: String { entry.id }
+}
+
+/// 假期/调休/周末颜色全部取自当前主题的语义状态色，随三套配色自动变化。
+private struct HolidayColors {
+    let theme: ThemeDefinition
+
+    var officialRed: Color { theme.text.failure.color }
+    var officialRedBg: Color { theme.text.failure.color.opacity(0.12) }
+    var officialRedBorder: Color { theme.text.failure.color.opacity(0.24) }
+
+    var workdayAmber: Color { theme.text.permission.color }
+    var workdayAmberBg: Color { theme.text.permission.color.opacity(0.12) }
+    var workdayAmberBorder: Color { theme.text.permission.color.opacity(0.24) }
+
+    var weekendText: Color { theme.text.failure.color.opacity(0.78) }
 }
 
 private extension Array where Element: Hashable {

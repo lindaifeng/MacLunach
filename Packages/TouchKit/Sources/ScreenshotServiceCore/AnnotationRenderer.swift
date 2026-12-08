@@ -305,7 +305,13 @@ public struct AnnotationRenderer: Sendable {
                 height: context.height
             ))
         case .magnifier:
-            guard let center = points.first, let magnifier = annotation.magnifier else { return }
+            guard let first = points.first, let magnifier = annotation.magnifier else { return }
+            let center: CGPoint
+            if points.count >= 2, let rect = AnnotationGeometry.boundingRect(points) {
+                center = CGPoint(x: rect.midX, y: rect.midY)
+            } else {
+                center = first
+            }
             drawMagnifier(
                 magnifier,
                 at: center,
@@ -341,7 +347,13 @@ public struct AnnotationRenderer: Sendable {
                 in: context
             )
         case .numberedMarker:
-            guard let center = points.first, let text = annotation.text else { return }
+            guard let first = points.first, let text = annotation.text else { return }
+            let center: CGPoint
+            if points.count >= 2, let rect = AnnotationGeometry.boundingRect(points) {
+                center = CGPoint(x: rect.midX, y: rect.midY)
+            } else {
+                center = first
+            }
             drawNumberedMarker(
                 text.value,
                 at: center,
@@ -725,11 +737,22 @@ public struct AnnotationRenderer: Sendable {
     ) {
         guard !value.isEmpty else { return }
         let font = makeFont(style: fontStyle, fallbackSize: fallbackFontSize, defaultBold: true)
-        let line = makeLine(value, font: font, color: color)
-        var ascent: CGFloat = 0
-        CTLineGetTypographicBounds(line, &ascent, nil, nil)
-        context.textPosition = CGPoint(x: anchor.x, y: anchor.y - ascent)
-        CTLineDraw(line, context)
+        let lines = value.components(separatedBy: "\n")
+        var cursorY = anchor.y
+        for lineText in lines {
+            if lineText.isEmpty {
+                cursorY -= CTFontGetAscent(font) + CTFontGetDescent(font) + max(2, CTFontGetLeading(font))
+                continue
+            }
+            let line = makeLine(lineText, font: font, color: color)
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+            context.textPosition = CGPoint(x: anchor.x, y: cursorY - ascent)
+            CTLineDraw(line, context)
+            cursorY -= ascent + descent + max(2, leading)
+        }
     }
 
     private func drawNumberedMarker(

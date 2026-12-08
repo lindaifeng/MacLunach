@@ -94,7 +94,11 @@ public struct ScrollingFrameAligner: Sendable {
             return .duplicate
         }
 
-        let maximumShift = lhs.height - max(1, configuration.minimumOverlap)
+        // 重叠下限对视口高度自适应：矮选区里固定 24 px 会占掉大半个视口，
+        // 只要一次滚动超过「视口高度 − 24」就完全无法拼接（实测 40 px 视口滚 30 px 即失败）。
+        // 高视口仍沿用配置值，短视口按高度的四分之一放宽，避免正常滚动被整帧拒绝。
+        let effectiveMinimumOverlap = max(4, min(configuration.minimumOverlap, lhs.height / 4))
+        let maximumShift = lhs.height - max(1, effectiveMinimumOverlap)
         guard maximumShift > 0 else { return .noReliableOverlap }
 
         // 第一阶段只在固定数量的行和稀疏像素上搜索。这样搜索成本与候选位移数
@@ -329,11 +333,14 @@ public struct ScrollingImageStitcher: Sendable {
             throw ScrollingCaptureError.inconsistentFrameSize
         }
         let currentPixels = try PixelFrame(frame)
+        // 首次追加时方向未定：两个方向都要试，由第一个可靠重叠确定方向。
+        // 旧实现默认只试 forward，用户第一次向上滚动时永远无法建立方向、整场不记录。
         let expectedDirection = direction ?? .forward
+        let searchDirections: [ScrollingDirection] = direction.map { [$0] } ?? [.forward, .backward]
         let primary = aligner.align(
             previous: previousPixels,
             current: currentPixels,
-            directions: [expectedDirection]
+            directions: searchDirections
         )
         switch primary {
         case .duplicate:

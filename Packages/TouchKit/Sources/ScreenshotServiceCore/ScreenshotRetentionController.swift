@@ -72,11 +72,26 @@ public actor ScreenshotRetentionController {
         configuration: ScreenshotHistoryConfiguration
     ) async throws {
         if configuration.isEnabled {
+            // 同一产物可能先以临时身份存在（用户随后重新开启历史）。必须先撤销临时记录，
+            // 否则 TTL 到期后会误删仍在历史里的截图。
+            try await store.removeTransients(ids: [artifact.id])
             try await store.insert(artifact, ocrSummary: ocrSummary)
             _ = try await enforce(configuration)
         } else if !configuration.keepsFilesWhenDisabled {
-            try removeArtifactFiles(artifact)
+            // 关闭历史且不保留文件时不能在 XPC 响应前删除：主进程可能仍要复制、标注或钉图。
+            // 改为登记受 TTL 管理的临时产物，到期后统一清理，避免截图永久留在磁盘上。
+            try await store.registerTransient(
+                id: artifact.id,
+                relativePath: artifact.relativePath,
+                thumbnailRelativePath: artifact.thumbnailRelativePath,
+                expiresAt: now().addingTimeInterval(transientLifetime(hours: configuration.trashRetentionHours))
+            )
         }
+        _ = try await sweepExpiredTransients()
+    }
+
+    public func recentArtifacts() async throws -> [ScreenshotArtifact] {
+        try await store.search(.init(limit: 20)).map(\.artifact)
     }
 
     public func updateOCRSummary(artifactID: UUID, summary: String) async throws {
@@ -124,6 +139,8 @@ public actor ScreenshotRetentionController {
                 trashPaths[item.id] = trashRelativePath
             }
             try await store.markDeleted(trashPaths, at: now())
+            // 已进入历史回收区，交由历史保留策略管理，不再重复登记为临时产物。
+            try await store.removeTransients(ids: items.map(\.id))
         } catch {
             rollback(moves)
             throw ScreenshotRetentionError.fileOperationFailed(String(describing: error))
@@ -134,7 +151,10 @@ public actor ScreenshotRetentionController {
     ///
     /// 开启历史时复用历史记录删除流程；关闭历史但仍保留文件时，也会将原图与缩略图
     /// 一起移动到回收区，而不是由主应用直接永久删除。
-    public func discard(_ artifact: ScreenshotArtifact) async throws {
+    public func discard(
+        _ artifact: ScreenshotArtifact,
+        transientRetentionHours: Int = ScreenshotHistoryConfiguration().trashRetentionHours
+    ) async throws {
         if let item = try await store.item(id: artifact.id) {
             guard item.deletedAt == nil else { return }
             try await delete(ids: [artifact.id])
@@ -163,6 +183,32 @@ public actor ScreenshotRetentionController {
             rollback(moves)
             throw ScreenshotRetentionError.fileOperationFailed(String(describing: error))
         }
+        // 该产物没有历史记录，回收区目录缺少可依赖的数据库记录；必须登记为临时产物，
+        // 否则 `.Trash/<id>` 会被永久遗漏（历史清理只处理有记录的删除项）。
+        try await store.registerTransient(
+            id: artifact.id,
+            relativePath: trashRelativePath,
+            expiresAt: now().addingTimeInterval(transientLifetime(hours: transientRetentionHours))
+        )
+    }
+
+    /// 清理到期的临时产物与文件。
+    ///
+    /// 关闭历史且不保留文件时登记的产物、以及无历史记录的回收区目录都在此统一回收，
+    /// 保证「不保留」的语义最终落实到磁盘，同时不给本次会话制造失效的中间态。
+    @discardableResult
+    public func sweepExpiredTransients() async throws -> [UUID] {
+        let records = try await store.expiredTransients(before: now(), limit: operationLimit)
+        guard !records.isEmpty else { return [] }
+        for record in records {
+            for relativePath in [record.relativePath, record.thumbnailRelativePath].compactMap({ $0 }) {
+                guard let url = try? safeURL(for: relativePath),
+                      fileOperations.fileExists(at: url) else { continue }
+                try? fileOperations.removeItem(at: url)
+            }
+        }
+        try await store.removeTransients(ids: records.map(\.id))
+        return records.map(\.id)
     }
 
     public func restore(id: UUID) async throws {
@@ -281,13 +327,9 @@ public actor ScreenshotRetentionController {
         return ext.isEmpty ? base : "\(base).\(ext)"
     }
 
-    private func removeArtifactFiles(_ artifact: ScreenshotArtifact) throws {
-        for relativePath in [artifact.relativePath, artifact.thumbnailRelativePath].compactMap({ $0 }) {
-            let url = try safeURL(for: relativePath)
-            guard fileOperations.fileExists(at: url) else { continue }
-            do { try fileOperations.removeItem(at: url) }
-            catch { throw ScreenshotRetentionError.fileOperationFailed(String(describing: error)) }
-        }
+    /// 「不保留文件」时临时产物的存活时长：至少 1 小时，默认沿用回收区保留时长。
+    private func transientLifetime(hours: Int) -> TimeInterval {
+        TimeInterval(max(1, hours)) * 3_600
     }
 
     private func rollback(_ moves: [Move]) {

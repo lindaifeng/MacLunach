@@ -14,9 +14,48 @@ struct FeatureAreaSettingsView: View {
                 theme: theme
             )
 
-            ForEach(featureStore.plugins, id: \.manifest.id) { plugin in
-                featureCard(plugin)
+            if !featureStore.registrationErrors.isEmpty {
+                registrationErrorCard
             }
+
+            SettingsCard(theme: theme) {
+                VStack(spacing: 0) {
+                    ForEach(Array(featureStore.plugins.enumerated()), id: \.element.manifest.id) { index, plugin in
+                        featureCard(plugin)
+                            .padding(.vertical, 9)
+                        if index < featureStore.plugins.count - 1 {
+                            SettingsDivider(theme: theme)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 插件注册失败不再静默丢弃：把原因显示在功能区列表上方，同时由 store 写入日志。
+    private var registrationErrorCard: some View {
+        SettingsCard(theme: theme) {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(
+                    "有 \(featureStore.registrationErrors.count) 个插件未能注册，已从功能区与启动页隐藏",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(theme.text.failure.color)
+                .accessibilityIdentifier("settings.featureArea.registrationErrors")
+
+                ForEach(featureStore.registrationErrorSummaries, id: \.self) { summary in
+                    Text(summary)
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.text.secondary.color)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text("请确认插件与当前宿主版本兼容，或更新到最新版本。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.text.weak.color)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -24,17 +63,17 @@ struct FeatureAreaSettingsView: View {
         let manifest = plugin.manifest
         let state = featureStore.states[manifest.id] ?? .unloaded
 
-        return SettingsCard(theme: theme) {
+        return HStack(spacing: 12) {
             HStack(spacing: 12) {
                 Button {
                     onSelect(manifest.id)
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: manifest.symbolName)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(theme.accent.color)
-                            .frame(width: 38, height: 38)
-                            .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(theme.icon.neutral.color)
+                            .frame(width: 36, height: 36)
+                            .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         VStack(alignment: .leading, spacing: 3) {
                             Text(manifest.name)
                                 .font(.system(size: 13.5, weight: .semibold))
@@ -90,9 +129,9 @@ struct FeatureAreaSettingsView: View {
         case .running:
             return ("执行中", "hourglass", theme.accent.color)
         case .restricted:
-            return nil
+            return ("需授权", "lock.fill", theme.text.permission.color)
         case .failed:
-            return ("故障", "exclamationmark.triangle.fill", .red)
+            return ("故障", "exclamationmark.triangle.fill", theme.text.failure.color)
         case .disabled:
             return ("已停用", "pause.circle.fill", theme.text.secondary.color)
         }

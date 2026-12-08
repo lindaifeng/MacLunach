@@ -8,6 +8,12 @@ public actor XPCScreenCaptureService: ScreenshotCapturing {
         self.client = client
     }
 
+    public func recentArtifacts() async throws -> [ScreenshotArtifact] { try await client.recentArtifacts() }
+
+    public func freezeSelectionContent() async throws -> ScreenshotSelectionContent {
+        try await client.freezeSelectionContent()
+    }
+
     public func availableSelectionContent() async throws -> ScreenshotSelectionContent {
         try await client.availableSelectionContent()
     }
@@ -29,7 +35,19 @@ public actor XPCScreenCaptureService: ScreenshotCapturing {
     }
 
     public func exportArtifact(_ artifact: ScreenshotArtifact, to destinationURL: URL) async throws -> URL {
-        try await client.exportArtifact(artifact, to: destinationURL)
+        try await client.exportArtifact(artifact, to: destinationURL, allowsOverwrite: false)
+    }
+
+    public func exportArtifact(
+        _ artifact: ScreenshotArtifact,
+        to destinationURL: URL,
+        allowsOverwrite: Bool
+    ) async throws -> URL {
+        try await client.exportArtifact(
+            artifact,
+            to: destinationURL,
+            allowsOverwrite: allowsOverwrite
+        )
     }
 
     public func deleteArtifact(_ artifact: ScreenshotArtifact) async throws {

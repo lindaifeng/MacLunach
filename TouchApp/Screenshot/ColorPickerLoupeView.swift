@@ -114,7 +114,7 @@ enum ColorPickerLoupeView {
     }
 
     private static func drawConfirmButton(in rect: CGRect) {
-        NSColor.systemBlue.withAlphaComponent(0.95).setFill()
+        ScreenshotChromePalette.hudAccent.withAlphaComponent(0.95).setFill()
         NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8).fill()
         drawText("✓", at: CGPoint(x: rect.minX + 9, y: rect.minY + 5), bold: true)
     }

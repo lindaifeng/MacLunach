@@ -162,3 +162,72 @@ import Testing
     #expect(try await store.search("b", limit: 10).isEmpty)
     #expect(try await store.search("c", limit: 10).map(\.fileName) == ["c.txt"])
 }
+
+@Test func pruneIsolatedDatabasesRemovesObsoleteRecoveryAndExcessCorruptCopies() throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("TouchStorePrune-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let databaseURL = directory.appendingPathComponent("file-index.sqlite")
+    try Data("active".utf8).write(to: databaseURL)
+    let recovery = directory.appendingPathComponent("file-index.recovery-100.sqlite")
+    let olderCorrupt = directory.appendingPathComponent("file-index.corrupt-100.sqlite")
+    let latestCorrupt = directory.appendingPathComponent("file-index.corrupt-200.sqlite")
+    try Data("r".utf8).write(to: recovery)
+    try Data("c1".utf8).write(to: olderCorrupt)
+    try Data("c2".utf8).write(to: latestCorrupt)
+    try FileManager.default.setAttributes(
+        [.modificationDate: Date(timeIntervalSince1970: 100)],
+        ofItemAtPath: olderCorrupt.path
+    )
+    try FileManager.default.setAttributes(
+        [.modificationDate: Date(timeIntervalSince1970: 200)],
+        ofItemAtPath: latestCorrupt.path
+    )
+
+    FileIndexStore.pruneIsolatedDatabases(
+        near: databaseURL,
+        keepLatestCorruptCount: 1,
+        keepLatestRecoveryCount: 0
+    )
+
+    #expect(FileManager.default.fileExists(atPath: databaseURL.path))
+    #expect(!FileManager.default.fileExists(atPath: recovery.path))
+    #expect(!FileManager.default.fileExists(atPath: olderCorrupt.path))
+    #expect(FileManager.default.fileExists(atPath: latestCorrupt.path))
+}
+
+@Test func replacementKeepsPublishedRowsUntilCommitAndCanBeDiscarded() async throws {
+    let store = try FileIndexStore.temporary()
+    func record(_ name: String) -> FileIndexRecord {
+        .init(path: "/tmp/atomic/" + name, rootPath: "/tmp/atomic", contentType: "public.text", size: 1, createdAt: .now, modifiedAt: .now, isDirectory: false)
+    }
+    try await store.upsert([record("old.txt")])
+    let first = try await store.beginReplacement()
+    try await store.stage([record("new.txt")], replacement: first)
+    #expect(try await store.search("old", limit: 10).count == 1)
+    #expect(try await store.search("new", limit: 10).isEmpty)
+    try await store.discardReplacement(first)
+    #expect(try await store.recordCount() == 1)
+    let second = try await store.beginReplacement()
+    try await store.stage([record("new.txt")], replacement: second)
+    try await store.publishReplacement(second, scope: .root("/tmp/atomic"))
+    #expect(try await store.search("old", limit: 10).isEmpty)
+    #expect(try await store.search("new", limit: 10).count == 1)
+}
+
+@Test func subtreeReplacementPreservesSiblingAndRejectsStaleSession() async throws {
+    let store = try FileIndexStore.temporary()
+    func record(_ path: String) -> FileIndexRecord {
+        .init(path: path, rootPath: "/tmp/atomic", contentType: "public.text", size: 1, createdAt: .now, modifiedAt: .now, isDirectory: false)
+    }
+    try await store.upsert([record("/tmp/atomic/a/old.txt"), record("/tmp/atomic/ab/keep.txt")])
+    let run = try await store.beginReplacement()
+    try await store.stage([record("/tmp/atomic/a/new.txt")], replacement: run)
+    try await store.publishReplacement(run, scope: .subtree("/tmp/atomic/a"))
+    #expect(try await store.recordCount() == 2)
+    #expect(try await store.search("keep", limit: 10).count == 1)
+    await #expect(throws: FileIndexStoreError.executionFailed) {
+        try await store.stage([record("/tmp/atomic/a/stale.txt")], replacement: run)
+    }
+}

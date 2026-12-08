@@ -58,8 +58,12 @@ let package = Package(
         ),
         .target(name: "PomodoroFeature", dependencies: ["TouchFeatureAPI"]),
         .target(name: "HolidayCalendarFeature", dependencies: ["TouchFeatureAPI"]),
-        .target(name: "MarkdownPreviewFeature", dependencies: ["TouchFeatureAPI"]),
-        .target(name: "ParserToolsFeature", dependencies: ["TouchFeatureAPI"]),
+        .target(
+            name: "MarkdownPreviewFeature",
+            dependencies: ["TouchFeatureAPI"],
+            resources: [.copy("Resources")]
+        ),
+        .target(name: "ParserToolsFeature", dependencies: ["TouchFeatureAPI"], resources: [.copy("Resources")]),
         .target(name: "ClipboardFeature", dependencies: ["TouchFeatureAPI"], linkerSettings: [.linkedLibrary("sqlite3"), .linkedFramework("Security")]),
         .target(name: "TranslationFeature", dependencies: ["TouchFeatureAPI"]),
         .target(name: "OCRFeature", dependencies: ["TouchFeatureAPI"]),

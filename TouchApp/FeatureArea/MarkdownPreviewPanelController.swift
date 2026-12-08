@@ -10,6 +10,9 @@ final class MarkdownPreviewPanelController: NSObject, NSWindowDelegate, FeatureP
     private let panel: MarkdownEditingPanel
     private let model = MarkdownPreviewModel()
     private let onClose: () -> Void
+    private var pendingAction: (() -> Void)?
+    private var pendingCancellation: (() -> Void)?
+    private var allowsClose = false
 
     init(themeStore: ThemeStore, onClose: @escaping () -> Void) {
         self.onClose = onClose
@@ -30,46 +33,102 @@ final class MarkdownPreviewPanelController: NSObject, NSWindowDelegate, FeatureP
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.level = Self.featurePanelLevel
+        panel.isFloatingPanel = false
+        panel.level = .normal
         // 窗口只由原生标题栏拖动，避免编辑区和分栏线被当作窗口拖动区域。
         panel.isMovableByWindowBackground = false
+        panel.minSize = NSSize(width: 900, height: 540)
         panel.hidesOnDeactivate = false
         panel.contentView = NSHostingView(
             rootView: MarkdownPanelView(
                 model: model,
                 onOpenDocument: { [weak self] in self?.openDocument() },
                 onSaveDocument: { [weak self] in self?.saveDocument() },
-                onImportDocument: { [weak self] url in self?.loadDocument(at: url) ?? false }
+                onReloadDocument: { [weak self] in self?.reloadDocument() },
+                onImportDocument: { [weak self] url in self?.loadDocument(at: url) ?? false },
+                onCreateDocument: { [weak self] in self?.protectUnsavedChanges { [weak self] in self?.model.createDocument() } },
+                onSavePending: { [weak self] in self?.saveAndContinue() },
+                onDiscardPending: { [weak self] in self?.discardAndContinue() },
+                onCancelPending: { [weak self] in self?.cancelPending() }
             )
             .environmentObject(themeStore)
         )
         installWindowTopDragRegion(in: panel)
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(applicationDidBecomeActive),
-            name: NSApplication.didBecomeActiveNotification,
-            object: NSApp
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(applicationDidResignActive),
-            name: NSApplication.didResignActiveNotification,
-            object: NSApp
-        )
-    }
-
-    deinit {
-        NotificationCenter.default.removeObserver(self)
+        panel.onFind = { [weak self] in self?.model.showsSearch.toggle() }
+        panel.onSave = { [weak self] in self?.saveDocument() }
+        panel.onOpen = { [weak self] in self?.openDocument() }
+        panel.onReload = { [weak self] in self?.reloadDocument() }
     }
 
     var sessionWindow: NSWindow { panel }
+    var remainsVisibleWhenApplicationIsInactive: Bool { true }
 
     func show() {
         cancelFeaturePanelDismissal(panel)
-        panel.level = Self.featurePanelLevel
-        panel.center()
-        NSApp.activate()
+        TouchScreenPlacement.center(panel)
+        presentFeaturePanelWindow(panel)
+    }
+
+    private var activeSecurityScopedURL: URL?
+
+    deinit {
+        activeSecurityScopedURL?.stopAccessingSecurityScopedResource()
+    }
+
+    var hasUnsavedChanges: Bool { model.hasUnsavedChanges }
+
+    func confirmApplicationTermination(_ completion: @escaping (Bool) -> Void) {
+        guard pendingAction == nil else { completion(false); return }
+        protectUnsavedChanges({ completion(true) }, onCancel: { completion(false) })
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if allowsClose || !model.hasUnsavedChanges { return true }
+        protectUnsavedChanges { [weak self] in
+            guard let self else { return }
+            allowsClose = true
+            panel.close()
+            allowsClose = false
+        }
+        return false
+    }
+
+    private func protectUnsavedChanges(_ action: @escaping () -> Void, onCancel: (() -> Void)? = nil) {
+        guard model.hasUnsavedChanges else { action(); return }
+        guard pendingAction == nil else { onCancel?(); return }
+        pendingAction = action
+        pendingCancellation = onCancel
+        model.showsUnsavedConfirmation = true
+        panel.makeFirstResponder(nil)
         panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func saveAndContinue() {
+        let action = pendingAction
+        let cancel = pendingCancellation
+        pendingAction = nil
+        pendingCancellation = nil
+        model.showsUnsavedConfirmation = false
+        saveDocument { success in
+            if success { action?() } else { cancel?() }
+        }
+    }
+
+    private func discardAndContinue() {
+        let action = pendingAction
+        pendingAction = nil
+        pendingCancellation = nil
+        model.showsUnsavedConfirmation = false
+        model.discardChanges()
+        action?()
+    }
+
+    private func cancelPending() {
+        let cancel = pendingCancellation
+        pendingAction = nil
+        pendingCancellation = nil
+        model.showsUnsavedConfirmation = false
+        cancel?()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -77,21 +136,8 @@ final class MarkdownPreviewPanelController: NSObject, NSWindowDelegate, FeatureP
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        dismissFeaturePanelAfterResigningKey(panel)
+        dismissFeaturePanelAfterResigningKey(panel, keepsVisible: remainsVisibleWhenApplicationIsInactive)
     }
-
-    @objc private func applicationDidBecomeActive() {
-        if panel.isVisible {
-            panel.level = Self.featurePanelLevel
-        }
-    }
-
-    @objc private func applicationDidResignActive() {
-        // Finder 取焦点后保持普通功能窗口层级：仍可接收文件拖放，也不会固定在其他应用上方。
-        panel.level = .floating
-    }
-
-    private static let featurePanelLevel = NSWindow.Level.floating
 
     private func openDocument() {
         let picker = NSOpenPanel()
@@ -107,26 +153,63 @@ final class MarkdownPreviewPanelController: NSObject, NSWindowDelegate, FeatureP
         }
     }
 
-    private func loadDocument(at url: URL) -> Bool {
-        let pathExtension = url.pathExtension.lowercased()
-        guard pathExtension == "md" || pathExtension == "markdown" else { return false }
+    @discardableResult
+    func loadDocument(at url: URL) -> Bool {
+        guard MarkdownDocuments.accepts(url) else { return false }
         let didAccess = url.startAccessingSecurityScopedResource()
-        defer {
-            if didAccess { url.stopAccessingSecurityScopedResource() }
-        }
         do {
-            let content = try String(contentsOf: url, encoding: .utf8)
-            model.load(content: content, from: url)
-            return true
+            let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            guard values.isRegularFile == true, (values.fileSize ?? 0) <= 20 * 1024 * 1024 else {
+                if didAccess { url.stopAccessingSecurityScopedResource() }
+                model.statusMessage = "无法打开：请选择不超过 20 MB 的 Markdown 文本文件。"
+                return false
+            }
+            var succeeded = true
+            protectUnsavedChanges({ [weak self] in
+                guard let self else {
+                    if didAccess { url.stopAccessingSecurityScopedResource() }
+                    return
+                }
+                do {
+                    // 刷新同一文档时，必须等“保存并继续”完成后再读，避免载入保存前的旧快照。
+                    let content = try String(contentsOf: url, encoding: .utf8)
+                    if self.activeSecurityScopedURL != url {
+                        self.activeSecurityScopedURL?.stopAccessingSecurityScopedResource()
+                        self.activeSecurityScopedURL = didAccess ? url : nil
+                    } else if didAccess {
+                        // 同一 URL 重载不重复累计引用计数
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                    self.model.load(content: content, from: url)
+                } catch {
+                    if didAccess { url.stopAccessingSecurityScopedResource() }
+                    succeeded = false
+                    self.model.statusMessage = "无法打开：\(error.localizedDescription)"
+                }
+            }, onCancel: {
+                if didAccess { url.stopAccessingSecurityScopedResource() }
+            })
+            return succeeded
         } catch {
+            if didAccess { url.stopAccessingSecurityScopedResource() }
             model.statusMessage = "无法打开：\(error.localizedDescription)"
             return false
         }
     }
 
-    private func saveDocument() {
+    func showStatus(_ message: String) { model.statusMessage = message }
+
+    private func reloadDocument() {
+        guard let fileURL = model.fileURL else {
+            model.statusMessage = "请先打开或保存文档。"
+            return
+        }
+        _ = loadDocument(at: fileURL)
+    }
+
+    private func saveDocument(completion: @escaping (Bool) -> Void = { _ in }) {
         if let fileURL = model.fileURL {
-            writeDocument(to: fileURL)
+            completion(writeDocument(to: fileURL))
             return
         }
 
@@ -136,17 +219,21 @@ final class MarkdownPreviewPanelController: NSObject, NSWindowDelegate, FeatureP
         picker.canCreateDirectories = true
         picker.message = "保存 Markdown 文档"
         picker.beginSheetModal(for: panel) { [weak self] response in
-            guard response == .OK, let url = picker.url else { return }
-            self?.writeDocument(to: url)
+            guard response == .OK, let url = picker.url, let self else { completion(false); return }
+            completion(self.writeDocument(to: url))
         }
     }
 
-    private func writeDocument(to url: URL) {
+    private func writeDocument(to url: URL) -> Bool {
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
         do {
             try model.source.write(to: url, atomically: true, encoding: .utf8)
             model.markSaved(at: url)
+            return true
         } catch {
             model.statusMessage = "保存失败：\(error.localizedDescription)"
+            return false
         }
     }
 
@@ -157,49 +244,89 @@ final class MarkdownPreviewPanelController: NSObject, NSWindowDelegate, FeatureP
 
 private final class MarkdownEditingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+    var onFind: (() -> Void)?
+    var onSave: (() -> Void)?
+    var onOpen: (() -> Void)?
+    var onReload: (() -> Void)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "f": onFind?(); return true
+            case "s": onSave?(); return true
+            case "o": onOpen?(); return true
+            case "r": onReload?(); return true
+            default: break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 @MainActor
-private final class MarkdownPreviewModel: ObservableObject {
+final class MarkdownPreviewModel: ObservableObject {
     @Published var source = """
-    # Markdown
+    # 让阅读，回到内容本身。
 
-    左侧编辑，右侧立即预览。
+    在一念中打开 Markdown，安静地阅读，也能随时记录新的想法。
 
-    ## 开始写作
+    ## 从这里开始
 
-    - 支持 **粗体** 与 *斜体*
-    - 支持 `行内代码`
-    - 支持链接：[一念](https://example.com)
+    将 **.md 文件拖入窗口**，或点击右上角的文件夹打开文档。你也可以在 Finder 的「打开方式」中选择一念。
 
-    > 在发布前，先看见内容最终的样子。
+    - **阅读**：专注内容，用目录快速跳转。
+    - **分栏**：左边编辑，右边预览。
+    - **编辑**：为文字留出完整空间。
+
+    > 文档保留在你的电脑中。只有点击保存，才会写入修改。
+
+    ## 不止于文字
+
+    表格、任务列表、图片、公式和图表，都能在这里呈现。
 
     ```swift
     let thought = "所想即现"
     print(thought)
     ```
     """
+    @Published var showsUnsavedConfirmation = false
+    private var savedSource = ""
+    var hasUnsavedChanges: Bool { source != savedSource }
+    init() { savedSource = source }
+
     @Published var fileName = "未命名文档"
     @Published var fileURL: URL?
     @Published var statusMessage = "实时渲染"
     @Published private(set) var renderedHeadings: [RenderedMarkdownHeading] = []
     @Published var requestedPreviewAnchor: String?
+    @Published var scrollRequestRevision = 0
+    @Published var openRevision = UUID()
+    @Published var showsSearch = false
+    @Published var activePreviewAnchor: String?
 
     func load(content: String, from url: URL) {
         source = content
+        savedSource = content
         fileURL = url
         fileName = url.lastPathComponent
         statusMessage = "已打开"
+        requestedPreviewAnchor = nil
+        renderedHeadings = []
+        openRevision = UUID()
     }
 
     func markSaved(at url: URL) {
+        savedSource = source
         fileURL = url
         fileName = url.lastPathComponent
         statusMessage = "已保存"
     }
 
+    func discardChanges() { source = savedSource }
+
     func createDocument() {
         source = ""
+        savedSource = ""
         fileURL = nil
         fileName = "未命名.md"
         statusMessage = "新文档"
@@ -212,6 +339,7 @@ private final class MarkdownPreviewModel: ObservableObject {
 
     func scrollPreview(to anchor: String) {
         requestedPreviewAnchor = anchor
+        scrollRequestRevision += 1
     }
 }
 
@@ -265,13 +393,24 @@ private enum MarkdownWorkspaceMode: String, CaseIterable, Identifiable {
 private struct MarkdownPanelView: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: MarkdownPreviewModel
     let onOpenDocument: () -> Void
     let onSaveDocument: () -> Void
+    let onReloadDocument: () -> Void
     let onImportDocument: (URL) -> Bool
+    let onCreateDocument: () -> Void
+    let onSavePending: () -> Void
+    let onDiscardPending: () -> Void
+    let onCancelPending: () -> Void
     @State private var splitRatio: CGFloat = 0.5
     @State private var splitStartRatio: CGFloat?
-    @State private var mode: MarkdownWorkspaceMode = .split
+    @State private var mode: MarkdownWorkspaceMode = .reading
+    @AppStorage("me.touch.markdown-preview.font-size") private var readerFontSize = 16.0
+    @State private var searchQuery = ""
+    @State private var searchRevision = 0
+    @State private var searchesBackwards = false
+    @FocusState private var searchIsFocused: Bool
     @State private var splitScrollProgress: CGFloat = 0
     @State private var isDropTarget = false
     @StateObject private var outlineDrawer = MarkdownOutlineDrawerModel()
@@ -284,6 +423,7 @@ private struct MarkdownPanelView: View {
 
             VStack(spacing: 0) {
                 header
+                if model.showsSearch { searchBar }
                 Rectangle()
                     .fill(theme.card.border.color.opacity(0.42))
                     .frame(height: 1)
@@ -291,18 +431,22 @@ private struct MarkdownPanelView: View {
                 workspaceFooter
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous))
+        .preferredColorScheme(theme.preferredColorScheme)
         .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(theme.panel.edgeBorder.color, lineWidth: 1)
+            if model.showsUnsavedConfirmation { unsavedConfirmation }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous)
+                .stroke(theme.panel.edgeBorder.color, lineWidth: 0.5)
         }
         .overlay {
             if isDropTarget {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(theme.interactiveAccent.color.opacity(0.1))
                     Label("松开以导入 Markdown 文档", systemImage: "doc.badge.arrow.up")
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(theme.interactiveAccent.color)
                         .padding(.horizontal, 18)
                         .frame(height: 42)
@@ -315,109 +459,91 @@ private struct MarkdownPanelView: View {
             guard let url = urls.first(where: isMarkdownDocument), onImportDocument(url) else {
                 return false
             }
-            mode = .editing
             return true
         } isTargeted: { isDropTarget = $0 }
         .onAppear(perform: updateOutline)
         .onChange(of: model.renderedHeadings) { _, _ in updateOutline() }
         .onChange(of: mode) { _, _ in updateOutline() }
+        .onChange(of: model.openRevision) { _, _ in mode = .reading }
+        .onChange(of: model.activePreviewAnchor) { _, anchor in
+            if let anchor { outlineDrawer.select(anchor: anchor) }
+        }
+        .onChange(of: model.showsSearch) { _, shows in
+            if shows {
+                if mode == .editing { mode = .split }
+                searchIsFocused = true
+            }
+        }
         .ignoresSafeArea(.container, edges: .top)
     }
 
     private var header: some View {
         VStack(spacing: 0) {
-            // 与解析工具保持一致：原生窗口按钮独占上层，工具栏紧凑排列在下层。
-            Color.clear
-                .frame(height: 26)
-                .allowsHitTesting(false)
-
-            ZStack {
-                modeSelector
-
-                HStack(spacing: 10) {
-                    HStack(spacing: 10) {
-                        brandMark
-
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Markdown")
-                                .font(.system(size: 16, weight: .bold, design: .rounded))
-                                .foregroundStyle(theme.text.primary.color)
-                            Text(model.fileName)
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(theme.text.secondary.color)
-                                .lineLimit(1)
-                        }
-                    }
-                    Spacer(minLength: 236)
-
-                    ThemeIconButton(
-                        systemName: "list.bullet.indent",
-                        tooltip: "目录",
-                        accessibilityLabel: "打开目录",
-                        theme: theme,
-                        action: outlineDrawer.toggle
-                    )
-                    .accessibilityIdentifier("markdown.outline.toggle")
-                    toolbarButton("新建", symbol: "doc.badge.plus", action: createDocumentAndEdit)
-                    toolbarButton("打开", symbol: "folder", action: onOpenDocument)
-                        .accessibilityIdentifier("markdown.open-document")
-                    toolbarButton("保存", symbol: "square.and.arrow.down", isProminent: true, action: onSaveDocument)
-                        .accessibilityIdentifier("markdown.save-document")
+            Color.clear.frame(height: 28).allowsHitTesting(false)
+            HStack(spacing: 14) {
+                brandMark
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.fileName == "未命名文档" ? "Markdown" : model.fileName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.text.primary.color).lineLimit(1)
+                    Text(model.hasUnsavedChanges ? "有未保存的修改" : "一念 · Markdown 阅读器")
+                        .font(.system(size: 10.5)).foregroundStyle(theme.text.secondary.color)
                 }
-                .padding(.horizontal, 20)
+                .frame(minWidth: 80, maxWidth: 220, alignment: .leading)
+                Spacer(minLength: 8)
+                modeSelector
+                Spacer(minLength: 8)
+                ThemeIconButton(systemName: "list.bullet.indent", tooltip: "目录", accessibilityLabel: "打开目录", theme: theme, action: outlineDrawer.toggle)
+                    .accessibilityIdentifier("markdown.outline.toggle")
+                    .disabled(mode == .editing)
+                ThemeIconButton(systemName: "magnifyingglass", tooltip: "查找 ⌘F", accessibilityLabel: "查找文档", theme: theme) { model.showsSearch.toggle() }
+                    .accessibilityIdentifier("markdown.find")
+                ThemeIconButton(systemName: "doc.badge.plus", tooltip: "新建文档", accessibilityLabel: "新建", theme: theme, action: createDocumentAndEdit)
+                ThemeIconButton(systemName: "folder", tooltip: "打开文档 ⌘O", accessibilityLabel: "打开", theme: theme, action: onOpenDocument)
+                    .accessibilityIdentifier("markdown.open-document")
+                ThemeIconButton(systemName: "square.and.arrow.down", tooltip: "保存 ⌘S", accessibilityLabel: "保存", theme: theme, action: onSaveDocument)
+                    .accessibilityIdentifier("markdown.save-document")
             }
-            .frame(height: 52)
+            .padding(.horizontal, 22).frame(height: 54)
         }
-        .frame(height: 78)
         .background(theme.card.fill.color.opacity(0.26))
     }
 
     private var workspace: some View {
-        ZStack(alignment: .leading) {
-            switch mode {
-            case .reading:
-                previewPane(focused: true)
-
-            case .editing:
-                editorPane(focused: true)
-
-            case .split:
-                GeometryReader { proxy in
-                    let handleWidth: CGFloat = 10
-                    let contentWidth = max(1, proxy.size.width - handleWidth)
-                    let editorWidth = contentWidth * splitRatio
-                    let previewWidth = contentWidth - editorWidth
-
-                    HStack(spacing: 0) {
-                        if editorWidth > 1 {
-                            editorPane(focused: false)
-                                .frame(width: editorWidth)
+        GeometryReader { geometry in
+            HStack(spacing: 0) {
+                if outlineDrawer.isPresented && mode != .editing {
+                    MarkdownOutlineDrawer(
+                        state: outlineDrawer.state,
+                        activeAnchor: outlineDrawer.activeAnchor,
+                        theme: theme,
+                        reduceTransparency: reduceTransparency,
+                        onSelect: { heading in
+                            outlineDrawer.select(anchor: heading.id)
+                            model.scrollPreview(to: heading.id)
                         }
-                        splitHandle(contentWidth: contentWidth)
-                        if previewWidth > 1 {
-                            previewPane(focused: false)
-                                .frame(width: previewWidth)
+                    )
+                    .frame(width: geometry.size.width < 900 ? 200 : 240)
+                    .transition(reduceMotion ? .opacity : .move(edge: .leading).combined(with: .opacity))
+                }
+                switch mode {
+                case .reading:
+                    previewPane(focused: true)
+                case .editing:
+                    editorPane(focused: true)
+                case .split:
+                    GeometryReader { proxy in
+                        let contentWidth = max(1, proxy.size.width - 12)
+                        HStack(spacing: 0) {
+                            editorPane(focused: false).frame(width: contentWidth * splitRatio)
+                            splitHandle(contentWidth: contentWidth)
+                            previewPane(focused: false).frame(width: contentWidth * (1 - splitRatio))
                         }
                     }
                 }
             }
-
-            if outlineDrawer.isPresented {
-                MarkdownOutlineDrawer(
-                    state: outlineDrawer.state,
-                    activeAnchor: outlineDrawer.activeAnchor,
-                    theme: theme,
-                    reduceTransparency: reduceTransparency,
-                    onSelect: { heading in
-                        outlineDrawer.select(anchor: heading.id)
-                        model.scrollPreview(to: heading.id)
-                    }
-                )
-                .transition(reduceTransparency ? .opacity : .move(edge: .leading).combined(with: .opacity))
-                .zIndex(1)
-            }
         }
-        .animation(reduceTransparency ? nil : .easeOut(duration: theme.motion.duration), value: outlineDrawer.isPresented)
+        .animation(reduceMotion ? nil : .easeOut(duration: theme.motion.duration), value: outlineDrawer.isPresented)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -434,7 +560,6 @@ private struct MarkdownPanelView: View {
                 lineNumberBackgroundColor: markdownLineNumberBackgroundColor,
                 onImportDocument: { url in
                     guard onImportDocument(url) else { return false }
-                    mode = .editing
                     return true
                 },
                 onScroll: focused ? nil : { splitScrollProgress = $0 }
@@ -469,56 +594,73 @@ private struct MarkdownPanelView: View {
                 } else {
                     MarkdownWebPreview(
                         source: model.source,
+                        documentURL: model.fileURL,
+                        fontSize: readerFontSize,
+                        isDark: theme.text.primary.red > 0.5,
+                        reduceMotion: reduceMotion,
                         palette: .init(
                             primaryText: theme.text.primary.cssRGBA,
                             secondaryText: theme.text.secondary.cssRGBA,
                             weakText: theme.text.weak.cssRGBA,
                             accent: theme.interactiveAccent.cssRGBA,
-                            surface: theme.card.fill.cssRGBA,
-                            border: theme.card.border.cssRGBA
+                            surface: theme.panel.fallback.opaqueCSS,
+                            border: theme.card.border.cssRGBA,
+                            background: theme.card.fill.opaqueCSS(over: theme.panel.fallback)
                         ),
                         onRenderedHeadings: model.replaceRenderedHeadings,
-                        scrollAnchor: model.requestedPreviewAnchor
+                        onActiveHeading: { model.activePreviewAnchor = $0 },
+                        onOpenDocument: onImportDocument,
+                        onStatus: { model.statusMessage = $0 },
+                        scrollAnchor: model.requestedPreviewAnchor,
+                        scrollRevision: model.scrollRequestRevision,
+                        scrollProgress: focused ? nil : splitScrollProgress,
+                        searchQuery: model.showsSearch ? searchQuery : "",
+                        searchRevision: searchRevision,
+                        searchesBackwards: searchesBackwards
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .background(theme.card.fill.color.opacity(0.22))
-            .accessibilityIdentifier("markdown.rendered")
-            .accessibilityValue("已渲染：\(model.source)")
         }
         .frame(maxHeight: .infinity, alignment: .topLeading)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("markdown.rendered")
+        .accessibilityLabel("Markdown 预览")
+        .accessibilityValue("已渲染：\(model.source)")
     }
 
     private func splitHandle(contentWidth: CGFloat) -> some View {
         Rectangle()
             .fill(Color.clear)
-            .frame(width: 10)
+            .frame(width: 12)
             .overlay {
-                Rectangle()
-                    .fill(theme.card.border.color.opacity(0.58))
-                    .frame(width: 1)
+                ZStack {
+                    Rectangle()
+                        .fill(theme.card.border.color.opacity(0.42))
+                        .frame(width: 1)
+                    Capsule()
+                        .fill(theme.interactiveAccent.color.opacity(0.65))
+                        .frame(width: 3, height: 32)
+                }
             }
             .contentShape(Rectangle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        if splitStartRatio == nil { splitStartRatio = splitRatio }
-                        splitRatio = min(1, max(0, (splitStartRatio ?? splitRatio) + value.translation.width / contentWidth))
+                        if splitStartRatio == nil {
+                            splitStartRatio = splitRatio
+                        }
+                        let initial = splitStartRatio ?? splitRatio
+                        let delta = value.translation.width / contentWidth
+                        splitRatio = min(0.75, max(0.25, initial + delta))
                     }
                     .onEnded { _ in
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            if splitRatio < 0.04 {
-                                splitRatio = 0
-                            } else if splitRatio > 0.96 {
-                                splitRatio = 1
-                            }
-                        }
                         splitStartRatio = nil
                     }
             )
             .onTapGesture(count: 2) {
-                withAnimation(.easeInOut(duration: 0.2)) { splitRatio = 0.5 }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { splitRatio = 0.5 }
             }
             .onContinuousHover { phase in
                 switch phase {
@@ -532,43 +674,15 @@ private struct MarkdownPanelView: View {
             .accessibilityLabel("拖动以调整编辑与预览宽度，双击恢复等宽")
     }
 
-    private func toolbarButton(
-        _ title: String,
-        symbol: String,
-        isProminent: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: symbol)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(isProminent ? Color.white : theme.interactiveAccent.color)
-                .padding(.horizontal, 12)
-                .frame(height: 32)
-                .background(
-                    isProminent
-                        ? theme.interactiveAccent.color
-                        : theme.interactiveAccent.color.opacity(0.10),
-                    in: Capsule()
-                )
-                .overlay {
-                    if !isProminent {
-                        Capsule().stroke(theme.interactiveAccent.color.opacity(0.24), lineWidth: 1)
-                    }
-                }
-        }
-        .buttonStyle(.plain)
-    }
-
     private var brandMark: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(theme.icon.brandGradient.gradient)
-            Image(systemName: "text.document")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Color.white)
-        }
-        .frame(width: 32, height: 32)
-        .shadow(color: theme.interactiveAccent.color.opacity(0.2), radius: 7, y: 3)
+        LauncherFeatureIcon(
+            pluginID: "me.touch.markdown-preview",
+            fallbackSymbolName: "text.document",
+            size: 32,
+            fallbackColor: theme.icon.primary.color,
+            neutralColor: theme.icon.neutral.color,
+            tileColor: theme.card.fill.color
+        )
     }
 
     private var modeSelector: some View {
@@ -594,7 +708,7 @@ private struct MarkdownPanelView: View {
                         }
                         .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: reduceMotion))
                 .accessibilityIdentifier("markdown.mode.\(item.rawValue)")
                 .accessibilityValue(mode == item ? "已选择" : "未选择")
             }
@@ -603,43 +717,60 @@ private struct MarkdownPanelView: View {
         .background(theme.panel.fallback.color.opacity(0.32), in: Capsule())
     }
 
-    /// 浅色工作台使用高对比石墨色；深色工作台使用浅蓝，避免深色背景下行号消失。
+    /// 行号使用次级文字色，深浅主题下都保持可读但不抢正文。
     private var markdownLineNumberColor: Color {
-        switch theme.id {
-        case .defaultGlass, .day:
-            return theme.text.primary.color.opacity(0.82)
-        case .night, .graphite:
-            return theme.interactiveAccent.color.opacity(0.86)
-        }
+        theme.id.isDark
+            ? theme.text.secondary.color.opacity(0.9)
+            : theme.text.secondary.color
     }
 
     /// 覆盖 NSRulerView 的系统浅灰底，让行号栏真正融入工作台主题。
     private var markdownLineNumberBackgroundColor: Color {
-        switch theme.id {
-        case .defaultGlass, .day:
-            return theme.interactiveAccent.color.opacity(0.08)
-        case .night, .graphite:
-            return theme.panel.fallback.color.opacity(0.72)
-        }
+        theme.card.fill.color
     }
 
     private var workspaceFooter: some View {
         HStack(spacing: 12) {
+            Text(model.statusMessage)
+                .lineLimit(1)
+                .accessibilityIdentifier("markdown.status")
+            Text("·").foregroundStyle(theme.text.weak.color)
             Text("\(model.source.count) 个字符")
+                .monospacedDigit()
                 .accessibilityIdentifier("markdown.character-count")
 
             Spacer()
 
+            TextWorkspaceToolbarButton(systemName: "arrow.clockwise", tooltip: "从磁盘重新载入 ⌘R", accessibilityLabel: "重新载入文档", theme: theme, usesPrimaryForeground: true, size: 22, iconSize: 10, action: onReloadDocument)
+                .disabled(model.fileURL == nil)
+                .accessibilityIdentifier("markdown.reload")
+
+            HStack(spacing: 2) {
+                TextWorkspaceToolbarButton(systemName: "minus", tooltip: "缩小字号", accessibilityLabel: "缩小字号", theme: theme, usesPrimaryForeground: true, size: 24, iconSize: 11) {
+                    readerFontSize = max(12, readerFontSize - 1)
+                }
+                .accessibilityIdentifier("markdown.font.decrease")
+                Text("\(Int(readerFontSize))")
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(width: 18)
+                    .accessibilityLabel("正文字号 \(Int(readerFontSize))")
+                TextWorkspaceToolbarButton(systemName: "plus", tooltip: "放大字号", accessibilityLabel: "放大字号", theme: theme, usesPrimaryForeground: true, size: 24, iconSize: 11) {
+                    readerFontSize = min(24, readerFontSize + 1)
+                }
+                .accessibilityIdentifier("markdown.font.increase")
+            }
+
             HStack(spacing: 5) {
                 Text("阅读时长")
                 Text(readingTime)
+                    .monospacedDigit()
             }
             .accessibilityIdentifier("markdown.reading-time")
         }
-        .font(.system(size: 9.5, weight: .medium))
-        .foregroundStyle(theme.text.weak.color)
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(theme.text.secondary.color)
         .padding(.horizontal, 20)
-        .frame(height: 34)
+        .frame(height: 40)
         .background(theme.card.fill.color.opacity(0.24))
         .overlay(alignment: .top) {
             Rectangle()
@@ -648,10 +779,57 @@ private struct MarkdownPanelView: View {
         }
     }
 
+    private var searchBar: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "magnifyingglass").foregroundStyle(theme.text.secondary.color)
+            TextField("在文档中查找", text: $searchQuery)
+                .textFieldStyle(.plain).font(.system(size: 12))
+                .foregroundStyle(theme.text.primary.color)
+                .focused($searchIsFocused)
+                .onSubmit { searchesBackwards = false; searchRevision += 1 }
+                .accessibilityIdentifier("markdown.find.query")
+            ThemeIconButton(systemName: "chevron.up", tooltip: "上一处", accessibilityLabel: "查找上一处", theme: theme) {
+                searchesBackwards = true; searchRevision += 1
+            }
+            ThemeIconButton(systemName: "chevron.down", tooltip: "下一处", accessibilityLabel: "查找下一处", theme: theme) {
+                searchesBackwards = false; searchRevision += 1
+            }
+            ThemeIconButton(systemName: "xmark", tooltip: "关闭查找", accessibilityLabel: "关闭查找", theme: theme) {
+                model.showsSearch = false
+            }
+        }
+        .padding(.horizontal, 24).frame(height: 44)
+        .background(theme.search.fill.color)
+    }
+
+    private var unsavedConfirmation: some View {
+        ZStack {
+            theme.panel.fallback.color.opacity(0.92).ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 16) {
+                Text("保留未保存的修改？").font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(theme.text.primary.color)
+                Text("保存后继续，或放弃本次修改。取消会保留当前文档。")
+                    .font(.system(size: 13)).foregroundStyle(theme.text.secondary.color)
+                HStack(spacing: 12) {
+                    Button("取消", action: onCancelPending).keyboardShortcut(.cancelAction)
+                    Spacer()
+                    Button("不保存", action: onDiscardPending)
+                    Button("保存并继续", action: onSavePending).keyboardShortcut(.defaultAction)
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: reduceMotion))
+                .foregroundStyle(theme.interactiveAccent.color)
+            }
+            .padding(28).frame(width: 440)
+            .background(theme.card.fill.color, in: RoundedRectangle(cornerRadius: 16))
+            .accessibilityIdentifier("markdown.unsaved-confirmation")
+        }
+    }
+
     private var emptyEditorHint: some View {
         VStack(alignment: .leading, spacing: 7) {
             Text("开始编辑")
-                .font(.system(size: 15, weight: .semibold, design: .rounded))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(theme.text.secondary.color)
             Text("输入 # 标题开始编辑，或拖入 .md 文件到此窗口。")
                 .font(.system(size: 11))
@@ -665,7 +843,7 @@ private struct MarkdownPanelView: View {
                 .font(.system(size: 28, weight: .light))
                 .foregroundStyle(theme.interactiveAccent.color)
             Text("等待第一行内容")
-                .font(.system(size: 16, weight: .semibold, design: .rounded))
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(theme.text.primary.color)
             Text("在编辑区写下 Markdown，这张纸会实时成形。")
                 .font(.system(size: 11))
@@ -680,7 +858,7 @@ private struct MarkdownPanelView: View {
     }
 
     private func createDocumentAndEdit() {
-        model.createDocument()
+        onCreateDocument()
         mode = .editing
     }
 
@@ -694,106 +872,9 @@ private struct MarkdownPanelView: View {
     }
 
     private func isMarkdownDocument(_ url: URL) -> Bool {
-        let pathExtension = url.pathExtension.lowercased()
-        return pathExtension == "md" || pathExtension == "markdown"
+        MarkdownDocuments.accepts(url)
     }
 
-    @ViewBuilder
-    private func renderedBlock(_ block: MarkdownBlock) -> some View {
-        switch block {
-        case let .heading(level, text):
-            Text(inlineMarkdown(text))
-                .font(.system(size: headingSize(level), weight: level == 1 ? .bold : .semibold, design: .rounded))
-                .foregroundStyle(theme.text.primary.color)
-                .textSelection(.enabled)
-
-        case let .paragraph(text):
-            Text(inlineMarkdown(text))
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(theme.text.primary.color)
-                .lineSpacing(4)
-                .textSelection(.enabled)
-
-        case let .unorderedItem(text):
-            HStack(alignment: .firstTextBaseline, spacing: 9) {
-                Circle()
-                    .fill(theme.interactiveAccent.color)
-                    .frame(width: 5, height: 5)
-                Text(inlineMarkdown(text))
-                    .font(.system(size: 14))
-                    .foregroundStyle(theme.text.primary.color)
-                    .textSelection(.enabled)
-            }
-
-        case let .orderedItem(number, text):
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("\(number).")
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(theme.interactiveAccent.color)
-                    .frame(minWidth: 18, alignment: .trailing)
-                Text(inlineMarkdown(text))
-                    .font(.system(size: 14))
-                    .foregroundStyle(theme.text.primary.color)
-                    .textSelection(.enabled)
-            }
-
-        case let .quote(text):
-            HStack(alignment: .top, spacing: 11) {
-                Capsule()
-                    .fill(theme.interactiveAccent.color.opacity(0.78))
-                    .frame(width: 3)
-                Text(inlineMarkdown(text))
-                    .font(.system(size: 13.5, weight: .medium))
-                    .italic()
-                    .foregroundStyle(theme.text.secondary.color)
-                    .lineSpacing(3)
-                    .textSelection(.enabled)
-            }
-            .padding(.vertical, 4)
-
-        case let .code(language, source):
-            VStack(alignment: .leading, spacing: 8) {
-                if !language.isEmpty {
-                    Text(language.uppercased())
-                        .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(theme.interactiveAccent.color)
-                }
-                ScrollView(.horizontal) {
-                    Text(source)
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(theme.text.primary.color)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-            }
-            .padding(13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(theme.card.fill.color.opacity(0.82), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(theme.card.border.color.opacity(0.62), lineWidth: 1)
-            }
-
-        case .divider:
-            Rectangle()
-                .fill(theme.card.border.color.opacity(0.72))
-                .frame(height: 1)
-                .padding(.vertical, 3)
-        }
-    }
-
-    private func inlineMarkdown(_ source: String) -> AttributedString {
-        (try? AttributedString(markdown: source)) ?? AttributedString(source)
-    }
-
-    private func headingSize(_ level: Int) -> CGFloat {
-        switch level {
-        case 1: 25
-        case 2: 19
-        case 3: 16
-        default: 14
-        }
-    }
 }
 
 private let markdownLineNumberRulerWidth: CGFloat = 30
@@ -834,6 +915,7 @@ private struct MarkdownSourceEditor: NSViewRepresentable {
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
         textView.backgroundColor = .clear
+        textView.layoutManager?.allowsNonContiguousLayout = true
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(
             width: scrollView.contentSize.width,
@@ -973,21 +1055,90 @@ private final class MarkdownTextView: NSTextView {
     }
 }
 
+/// UTF-16 行首缓存；滚动只二分查找，编辑仅重新扫描相邻受影响的行。
+struct MarkdownLineStartIndex {
+    private(set) var starts = [0]
+    private(set) var scannedCharacterCount = 0
+
+    init(_ source: NSString) {
+        starts = [0] + Self.lineEnds(in: source, from: 0, to: source.length)
+        scannedCharacterCount = source.length
+    }
+
+    func lineIndex(at character: Int) -> Int {
+        var lower = 0
+        var upper = starts.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if starts[middle] <= character { lower = middle + 1 }
+            else { upper = middle }
+        }
+        return max(0, lower - 1)
+    }
+
+    mutating func update(_ source: NSString, editedRange: NSRange, changeInLength delta: Int) {
+        let oldEnd = NSMaxRange(editedRange) - delta
+        let first = lineIndex(at: max(0, editedRange.location - 1))
+        // 包含编辑边界两侧，正确处理 CR 与 LF 合并或拆开。
+        let last = min(starts.count, lineIndex(at: oldEnd + 1) + 1)
+        let begin = starts[first]
+        let end = last < starts.count ? starts[last] + delta : source.length
+        var replacement = Self.lineEnds(in: source, from: begin, to: end)
+        if last < starts.count, replacement.last == end { replacement.removeLast() }
+        if delta != 0 {
+            for position in last..<starts.count { starts[position] += delta }
+        }
+        starts.replaceSubrange((first + 1)..<last, with: replacement)
+        scannedCharacterCount = max(0, end - begin)
+    }
+
+    private static func lineEnds(in source: NSString, from begin: Int, to end: Int) -> [Int] {
+        var result: [Int] = []
+        var cursor = begin
+        while cursor < end {
+            var lineEnd = 0
+            var contentsEnd = 0
+            source.getLineStart(nil, end: &lineEnd, contentsEnd: &contentsEnd,
+                                for: NSRange(location: cursor, length: 0))
+            if lineEnd > contentsEnd { result.append(lineEnd) }
+            guard lineEnd > cursor else { break }
+            cursor = lineEnd
+        }
+        return result
+    }
+}
+
 @MainActor
-private final class MarkdownLineNumberRulerView: NSRulerView {
+final class MarkdownLineNumberRulerView: NSRulerView {
     weak var textView: NSTextView?
     var numberColor = NSColor.secondaryLabelColor
     var rulerBackgroundColor = NSColor.clear
+    private var lineIndex: MarkdownLineStartIndex
 
     init(scrollView: NSScrollView, textView: NSTextView) {
         self.textView = textView
+        lineIndex = MarkdownLineStartIndex(textView.string as NSString)
         super.init(scrollView: scrollView, orientation: .verticalRuler)
         clientView = textView
         ruleThickness = markdownLineNumberRulerWidth
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(storageDidEdit(_:)),
+            name: NSTextStorage.didProcessEditingNotification, object: textView.textStorage
+        )
     }
 
     required init(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    @objc private func storageDidEdit(_ notification: Notification) {
+        guard let storage = notification.object as? NSTextStorage,
+              storage.editedMask.contains(.editedCharacters) else { return }
+        lineIndex.update(storage.string as NSString, editedRange: storage.editedRange,
+                         changeInLength: storage.changeInLength)
+        needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1001,7 +1152,11 @@ private final class MarkdownLineNumberRulerView: NSRulerView {
               let layoutManager = textView.layoutManager,
               let textContainer = textView.textContainer else { return }
 
-        layoutManager.ensureLayout(for: textContainer)
+        let origin = textView.textContainerOrigin
+        let visibleRect = textView.visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
+        layoutManager.ensureLayout(forBoundingRect: visibleRect, in: textContainer)
+        let visibleGlyphs = layoutManager.glyphRange(forBoundingRect: visibleRect, in: textContainer)
+        let visibleCharacters = layoutManager.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
         let source = textView.string as NSString
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
@@ -1017,37 +1172,32 @@ private final class MarkdownLineNumberRulerView: NSRulerView {
             return
         }
 
-        var characterIndex = 0
-        var lineNumber = 1
-        while characterIndex < source.length {
-            let lineRange = source.lineRange(for: NSRange(location: characterIndex, length: 0))
-            let glyphIndex = layoutManager.glyphIndexForCharacter(at: characterIndex)
-            let fragment = layoutManager.lineFragmentRect(
-                forGlyphAt: glyphIndex,
-                effectiveRange: nil,
-                withoutAdditionalLayout: true
-            )
-            let point = convert(
-                NSPoint(x: 0, y: fragment.minY + textView.textContainerOrigin.y),
-                from: textView
-            )
-            let y = point.y
-            if y + fragment.height >= dirtyRect.minY, y <= dirtyRect.maxY {
-                drawLineNumber(lineNumber, y: y, attributes: attributes)
+        var currentLine = lineIndex.lineIndex(at: visibleCharacters.location)
+        while currentLine < lineIndex.starts.count {
+            let characterIndex = lineIndex.starts[currentLine]
+            guard characterIndex < source.length,
+                  characterIndex <= NSMaxRange(visibleCharacters) else { break }
+            // 可见范围可能从折行的中段开始；逻辑行首不在视口时不强制布局它。
+            if characterIndex >= visibleCharacters.location {
+                let glyphIndex = layoutManager.glyphIndexForCharacter(at: characterIndex)
+                let fragment = layoutManager.lineFragmentRect(
+                    forGlyphAt: glyphIndex, effectiveRange: nil, withoutAdditionalLayout: true
+                )
+                let point = convert(NSPoint(x: 0, y: fragment.minY + origin.y), from: textView)
+                if point.y + fragment.height >= dirtyRect.minY, point.y <= dirtyRect.maxY {
+                    drawLineNumber(currentLine + 1, y: point.y, attributes: attributes)
+                }
             }
-            if y > dirtyRect.maxY { break }
-            characterIndex = NSMaxRange(lineRange)
-            lineNumber += 1
+            currentLine += 1
         }
-
-        if source.character(at: source.length - 1) == 10 {
+        if lineIndex.starts.last == source.length,
+           NSMaxRange(visibleCharacters) == source.length,
+           layoutManager.extraLineFragmentTextContainer === textContainer {
             let extra = layoutManager.extraLineFragmentRect
-            let point = convert(
-                NSPoint(x: 0, y: extra.minY + textView.textContainerOrigin.y),
-                from: textView
-            )
-            let y = point.y
-            drawLineNumber(lineNumber, y: y, attributes: attributes)
+            let point = convert(NSPoint(x: 0, y: extra.minY + origin.y), from: textView)
+            if point.y + extra.height >= dirtyRect.minY, point.y <= dirtyRect.maxY {
+                drawLineNumber(lineIndex.starts.count, y: point.y, attributes: attributes)
+            }
         }
     }
 
@@ -1065,112 +1215,31 @@ private final class MarkdownLineNumberRulerView: NSRulerView {
     }
 }
 
-private enum MarkdownBlock {
-    case heading(level: Int, text: String)
-    case paragraph(String)
-    case unorderedItem(String)
-    case orderedItem(number: Int, text: String)
-    case quote(String)
-    case code(language: String, source: String)
-    case divider
-
-    static func parse(_ source: String) -> [MarkdownBlock] {
-        let lines = source.components(separatedBy: .newlines)
-        var blocks: [MarkdownBlock] = []
-        var paragraph: [String] = []
-        var codeLines: [String] = []
-        var codeLanguage = ""
-        var isInsideCode = false
-
-        func flushParagraph() {
-            guard !paragraph.isEmpty else { return }
-            blocks.append(.paragraph(paragraph.joined(separator: " ")))
-            paragraph.removeAll(keepingCapacity: true)
-        }
-
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-
-            if trimmed.hasPrefix("```") {
-                if isInsideCode {
-                    blocks.append(.code(language: codeLanguage, source: codeLines.joined(separator: "\n")))
-                    codeLines.removeAll(keepingCapacity: true)
-                    codeLanguage = ""
-                    isInsideCode = false
-                } else {
-                    flushParagraph()
-                    codeLanguage = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                    isInsideCode = true
-                }
-                continue
-            }
-
-            if isInsideCode {
-                codeLines.append(line)
-                continue
-            }
-
-            if trimmed.isEmpty {
-                flushParagraph()
-                continue
-            }
-
-            let headingMarks = trimmed.prefix { $0 == "#" }.count
-            if (1...6).contains(headingMarks), trimmed.dropFirst(headingMarks).first == " " {
-                flushParagraph()
-                blocks.append(.heading(
-                    level: headingMarks,
-                    text: String(trimmed.dropFirst(headingMarks + 1))
-                ))
-            } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-                flushParagraph()
-                blocks.append(.divider)
-            } else if trimmed.hasPrefix("> ") {
-                flushParagraph()
-                blocks.append(.quote(String(trimmed.dropFirst(2))))
-            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
-                flushParagraph()
-                blocks.append(.unorderedItem(String(trimmed.dropFirst(2))))
-            } else if let marker = orderedListMarker(in: trimmed) {
-                flushParagraph()
-                blocks.append(.orderedItem(number: marker.number, text: marker.text))
-            } else {
-                paragraph.append(trimmed)
-            }
-        }
-
-        flushParagraph()
-        if isInsideCode {
-            blocks.append(.code(language: codeLanguage, source: codeLines.joined(separator: "\n")))
-        }
-        return blocks
-    }
-
-    private static func orderedListMarker(in line: String) -> (number: Int, text: String)? {
-        guard let dot = line.firstIndex(of: "."), dot != line.startIndex else { return nil }
-        let numberText = line[..<dot]
-        let remainder = line[line.index(after: dot)...]
-        guard let number = Int(numberText), remainder.first == " " else { return nil }
-        return (number, String(remainder.dropFirst()))
-    }
-}
-
-private extension ThemeColorToken {
-    var cssRGBA: String {
-        let cssRed = Int((self.red * 255).rounded())
-        let cssGreen = Int((self.green * 255).rounded())
-        let cssBlue = Int((self.blue * 255).rounded())
-        return "rgba(\(cssRed), \(cssGreen), \(cssBlue), \(self.opacity))"
-    }
-}
-
-private struct MarkdownWebPreviewPalette: Equatable {
+struct MarkdownWebPreviewPalette: Equatable, Codable {
     let primaryText: String
     let secondaryText: String
     let weakText: String
     let accent: String
     let surface: String
     let border: String
+    let background: String
+}
+
+private extension ThemeColorToken {
+    var cssRGBA: String {
+        "rgba(\(Int(red * 255)), \(Int(green * 255)), \(Int(blue * 255)), \(opacity))"
+    }
+
+    var opaqueCSS: String {
+        "rgb(\(Int((red * 255).rounded())), \(Int((green * 255).rounded())), \(Int((blue * 255).rounded())))"
+    }
+
+    func opaqueCSS(over background: ThemeColorToken) -> String {
+        let r = Int(((red * opacity + background.red * (1 - opacity)) * 255).rounded())
+        let g = Int(((green * opacity + background.green * (1 - opacity)) * 255).rounded())
+        let b = Int(((blue * opacity + background.blue * (1 - opacity)) * 255).rounded())
+        return "rgb(\(r), \(g), \(b))"
+    }
 }
 
 private struct MarkdownOutlineDrawer: View {
@@ -1189,7 +1258,7 @@ private struct MarkdownOutlineDrawer: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(theme.interactiveAccent.color)
                 Text("目录")
-                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(theme.text.primary.color)
                 Spacer()
             }
@@ -1235,7 +1304,7 @@ private struct MarkdownOutlineDrawer: View {
             }
             .frame(maxHeight: .infinity, alignment: .top)
         }
-        .frame(width: 240)
+        .frame(maxWidth: .infinity)
         .background(
             (reduceTransparency ? theme.panel.fallback.color : theme.card.fill.color.opacity(0.96))
         )
@@ -1244,7 +1313,6 @@ private struct MarkdownOutlineDrawer: View {
                 .fill(theme.card.border.color.opacity(0.7))
                 .frame(width: 1)
         }
-        .shadow(color: theme.panel.shadow.color.color.opacity(reduceTransparency ? 0.12 : 0.28), radius: 18, x: 7, y: 0)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Markdown 目录")
     }
@@ -1262,9 +1330,9 @@ private struct MarkdownOutlineDrawer: View {
                 .padding(.horizontal, 9)
                 .background(
                     isActive ? theme.interactiveAccent.color.opacity(0.14) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: reduceMotion))
         .padding(.leading, CGFloat(max(0, heading.level - 1)) * 12)
@@ -1278,34 +1346,6 @@ private struct MarkdownOutlineDrawer: View {
 /// `MarkdownPreviewModel.source`，因此目录行为不会改动用户的 Markdown 文本。
 enum MarkdownPreviewOutlineBridge {
     static let messageName = "touchMarkdownOutline"
-
-    static let collectHeadingsScript = """
-    Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6')).map((node, index) => {
-      if (!node.id) node.id = `touch-heading-${index}`;
-      return {
-        level: Number(node.tagName.slice(1)),
-        title: node.textContent || '',
-        anchor: node.id || `touch-heading-${index}`
-      };
-    })
-    """
-
-    static let observationScript = """
-    (() => {
-      const publish = () => {
-        const headings = \(collectHeadingsScript);
-        window.webkit.messageHandlers.\(messageName).postMessage(headings);
-      };
-      let timer;
-      const publishAfterScrollingSettles = () => {
-        window.clearTimeout(timer);
-        timer = window.setTimeout(publish, 120);
-      };
-      window.addEventListener('scroll', publishAfterScrollingSettles, { passive: true });
-      document.addEventListener('scroll', publishAfterScrollingSettles, { passive: true, capture: true });
-      publish();
-    })();
-    """
 
     static func headings(from messageBody: Any) -> [RenderedMarkdownHeading] {
         guard let values = messageBody as? [[String: Any]] else { return [] }
@@ -1326,185 +1366,347 @@ enum MarkdownPreviewOutlineBridge {
     }
 }
 
+/// 所有 WebKit 任务及终止状态仅在主线程访问；后台操作只持有 URL 和取消状态。
+@MainActor
+final class MarkdownReaderSchemeHandler: NSObject, WKURLSchemeHandler {
+    struct Resource: Sendable {
+        let data: Data
+        let mime: String
+    }
+
+    typealias Loader = @Sendable (URL, @Sendable () -> Bool) throws -> Resource
+    private struct Pending {
+        let task: any WKURLSchemeTask
+        let operation: MarkdownResourceReadOperation
+    }
+    private let queue: OperationQueue
+    private let loader: Loader
+    private var pending: [ObjectIdentifier: Pending] = [:]
+
+    init(loader: @escaping Loader = MarkdownReaderSchemeHandler.readResource) {
+        self.loader = loader
+        queue = OperationQueue()
+        queue.name = "me.touch.markdown.resources"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 2
+        super.init()
+    }
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
+        let identifier = ObjectIdentifier(urlSchemeTask)
+        pending.removeValue(forKey: identifier)?.operation.cancel()
+        guard let url = urlSchemeTask.request.url else {
+            urlSchemeTask.didFailWithError(CocoaError(.fileReadUnsupportedScheme))
+            return
+        }
+        let operation = MarkdownResourceReadOperation(url: url, loader: loader) { [weak self] operation, result in
+            Task { @MainActor [weak self] in
+                self?.complete(identifier, operation: operation, url: url, result: result)
+            }
+        }
+        pending[identifier] = Pending(task: urlSchemeTask, operation: operation)
+        queue.addOperation(operation)
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {
+        pending.removeValue(forKey: ObjectIdentifier(urlSchemeTask))?.operation.cancel()
+    }
+
+    func cancelAll() {
+        let tasks = pending.values
+        pending.removeAll()
+        for task in tasks { task.operation.cancel() }
+        queue.cancelAllOperations()
+    }
+
+    private func complete(
+        _ identifier: ObjectIdentifier, operation: MarkdownResourceReadOperation,
+        url: URL, result: Result<Resource, Error>
+    ) {
+        func isActive() -> Bool {
+            pending[identifier]?.operation === operation && !operation.isCancelled
+        }
+        guard isActive(), let task = pending[identifier]?.task else { return }
+        switch result {
+        case let .success(resource):
+            task.didReceive(URLResponse(url: url, mimeType: resource.mime,
+                                       expectedContentLength: resource.data.count, textEncodingName: nil))
+            // 回调可能同步导致导航或 stop，必须逐次重新验证。
+            guard isActive() else { return }
+            task.didReceive(resource.data)
+            guard isActive() else { return }
+            pending.removeValue(forKey: identifier)
+            task.didFinish()
+        case let .failure(error):
+            pending.removeValue(forKey: identifier)
+            task.didFailWithError(error)
+        }
+    }
+
+    nonisolated static func readResource(url: URL, isCancelled: @Sendable () -> Bool) throws -> Resource {
+        let file: URL
+        if url.host == "assets" {
+            let directory = MarkdownReaderResources.directoryURL.resolvingSymlinksInPath()
+            file = directory.appendingPathComponent(url.path).standardizedFileURL.resolvingSymlinksInPath()
+            guard file.path.hasPrefix(directory.path + "/") else { throw CocoaError(.fileReadNoPermission) }
+        } else if let image = MarkdownDocuments.imageURL(for: url) {
+            let resolved = image.resolvingSymlinksInPath()
+            guard let imageType = UTType(filenameExtension: resolved.pathExtension),
+                  imageType.conforms(to: .image) else { throw CocoaError(.fileReadNoPermission) }
+            file = resolved
+        } else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        let limit = 32 * 1024 * 1024
+        let values = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard values.isRegularFile == true, (values.fileSize ?? 0) <= limit else {
+            throw CocoaError(.fileReadTooLarge)
+        }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var data = Data()
+        // 分块读取提供取消点，且文件在检查后增长也不能越过原有上限。
+        while true {
+            guard !isCancelled() else { throw CancellationError() }
+            let chunk = try handle.read(upToCount: min(256 * 1024, limit - data.count + 1)) ?? Data()
+            guard !chunk.isEmpty else { break }
+            guard chunk.count <= limit - data.count else { throw CocoaError(.fileReadTooLarge) }
+            data.append(chunk)
+        }
+        guard !isCancelled() else { throw CancellationError() }
+        let mime: String
+        switch file.pathExtension.lowercased() {
+        case "js": mime = "application/javascript"
+        case "css": mime = "text/css"
+        case "woff2": mime = "font/woff2"
+        case "woff": mime = "font/woff"
+        default: mime = UTType(filenameExtension: file.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        }
+        return Resource(data: data, mime: mime)
+    }
+}
+
+private final class MarkdownResourceReadOperation: Operation, @unchecked Sendable {
+    private let url: URL
+    private let loader: MarkdownReaderSchemeHandler.Loader
+    private let completion: @Sendable (MarkdownResourceReadOperation, Result<MarkdownReaderSchemeHandler.Resource, Error>) -> Void
+
+    init(url: URL, loader: @escaping MarkdownReaderSchemeHandler.Loader,
+         completion: @escaping @Sendable (MarkdownResourceReadOperation, Result<MarkdownReaderSchemeHandler.Resource, Error>) -> Void) {
+        self.url = url
+        self.loader = loader
+        self.completion = completion
+        super.init()
+    }
+
+    override func main() {
+        guard !isCancelled else { return }
+        let result = Result { try loader(url, { self.isCancelled }) }
+        guard !isCancelled else { return }
+        completion(self, result)
+    }
+}
+
+enum MarkdownReaderPage {
+    // 使样式、脚本、公式字体与页面同源；文档资源使用 payload 中独立的文件基址。
+    static let baseURL = URL(string: "touch-markdown://assets/")!
+    static let html = """
+    <!doctype html>
+    <html lang="zh-CN"><head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src touch-markdown://assets/; style-src touch-markdown: 'unsafe-inline'; img-src touch-markdown: https: http: data:; font-src touch-markdown:; connect-src 'none'; base-uri touch-markdown:; form-action 'none'">
+    <link rel="stylesheet" href="touch-markdown://assets/reader.css">
+    </head><body>
+    <article aria-label="Markdown 正文"></article>
+    <dialog id="image-viewer" aria-label="图片预览"><figure><img alt=""><figcaption></figcaption></figure><button type="button">关闭图片预览 · Esc</button></dialog>
+    <script src="touch-markdown://assets/reader.js"></script>
+    </body></html>
+    """
+}
+
+private struct MarkdownRenderPayload: Codable, Equatable {
+    let source: String
+    let document: String
+    let baseURL: String
+    let fontSize: Double
+    let dark: Bool
+    let reduceMotion: Bool
+    let palette: MarkdownWebPreviewPalette
+}
+
 @MainActor
 private struct MarkdownWebPreview: NSViewRepresentable {
     let source: String
+    let documentURL: URL?
+    let fontSize: Double
+    let isDark: Bool
+    let reduceMotion: Bool
     let palette: MarkdownWebPreviewPalette
     let onRenderedHeadings: ([RenderedMarkdownHeading]) -> Void
+    let onActiveHeading: (String?) -> Void
+    let onOpenDocument: (URL) -> Bool
+    let onStatus: (String) -> Void
     let scrollAnchor: String?
+    let scrollRevision: Int
+    let scrollProgress: CGFloat?
+    let searchQuery: String
+    let searchRevision: Int
+    let searchesBackwards: Bool
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onRenderedHeadings: onRenderedHeadings)
-    }
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.userContentController.add(
-            context.coordinator,
-            name: MarkdownPreviewOutlineBridge.messageName
-        )
-
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        configuration.setURLSchemeHandler(MarkdownReaderSchemeHandler(), forURLScheme: "touch-markdown")
+        for name in [MarkdownPreviewOutlineBridge.messageName, "touchMarkdownAction"] {
+            configuration.userContentController.add(context.coordinator, name: name)
+        }
         let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.setValue(false, forKey: "drawsBackground")
         webView.navigationDelegate = context.coordinator
         webView.allowsMagnification = true
+        webView.setValue(false, forKey: "drawsBackground")
+        webView.setAccessibilityIdentifier("markdown.web-content")
+        context.coordinator.webView = webView
+        webView.loadHTMLString(MarkdownReaderPage.html, baseURL: MarkdownReaderPage.baseURL)
         return webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
-        context.coordinator.onRenderedHeadings = onRenderedHeadings
-        context.coordinator.requestScroll(to: scrollAnchor, in: webView)
-        let html = MarkdownHTMLRenderer.document(source: source, palette: palette)
-        guard context.coordinator.loadedHTML != html else { return }
-        context.coordinator.loadedHTML = html
-        context.coordinator.hasFinishedLoadingCurrentDocument = false
-        webView.loadHTMLString(html, baseURL: nil)
+        context.coordinator.parent = self
+        context.coordinator.update()
     }
 
-    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
-        nsView.configuration.userContentController.removeScriptMessageHandler(
-            forName: MarkdownPreviewOutlineBridge.messageName
-        )
-        nsView.navigationDelegate = nil
+    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.renderTask?.cancel()
+        (webView.configuration.urlSchemeHandler(forURLScheme: "touch-markdown") as? MarkdownReaderSchemeHandler)?.cancelAll()
+        for name in [MarkdownPreviewOutlineBridge.messageName, "touchMarkdownAction"] {
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: name)
+        }
+        webView.navigationDelegate = nil
+        webView.stopLoading()
     }
 
+    @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-        var loadedHTML = ""
-        var onRenderedHeadings: ([RenderedMarkdownHeading]) -> Void
-        var requestedScrollAnchor: String?
-        var hasFinishedLoadingCurrentDocument = false
+        var parent: MarkdownWebPreview
+        weak var webView: WKWebView?
+        var renderTask: Task<Void, Never>?
+        private var ready = false
+        private var lastPayload: MarkdownRenderPayload?
+        private var lastAnchor: String?
+        private var lastScrollRevision = -1
+        private var lastProgress: CGFloat?
+        private var lastSearch = ""
+        private var lastSearchRevision = -1
 
-        init(onRenderedHeadings: @escaping ([RenderedMarkdownHeading]) -> Void) {
-            self.onRenderedHeadings = onRenderedHeadings
+        init(parent: MarkdownWebPreview) { self.parent = parent }
+
+        func update() {
+            guard ready, let webView else { return }
+            let payload = MarkdownRenderPayload(
+                source: parent.source,
+                document: parent.documentURL?.absoluteString ?? "untitled",
+                baseURL: MarkdownDocuments.resourceBaseURL(for: parent.documentURL).absoluteString,
+                fontSize: parent.fontSize,
+                dark: parent.isDark,
+                reduceMotion: parent.reduceMotion,
+                palette: parent.palette
+            )
+            if lastPayload != payload {
+                let isFirstRender = lastPayload == nil
+                lastPayload = payload
+                renderTask?.cancel()
+                renderTask = Task { [weak self, weak webView] in
+                    if !isFirstRender { try? await Task.sleep(for: .milliseconds(140)) }
+                    guard !Task.isCancelled, let self, let webView,
+                          let encoded = try? JSONEncoder().encode(payload),
+                          let literal = String(data: encoded, encoding: .utf8) else { return }
+                    webView.evaluateJavaScript("void window.touchMarkdown.render(\(literal)).catch(error => window.webkit.messageHandlers.touchMarkdownAction.postMessage({action:'renderError', message:String(error)}));") { [weak self] _, error in
+                        if let error { self?.parent.onStatus("预览失败：\(error.localizedDescription)") }
+                    }
+                }
+            }
+            if lastAnchor != parent.scrollAnchor || lastScrollRevision != parent.scrollRevision {
+                lastAnchor = parent.scrollAnchor
+                lastScrollRevision = parent.scrollRevision
+                if let anchor = parent.scrollAnchor {
+                    let script = MarkdownPreviewOutlineBridge.scrollToHeadingScript(anchor: anchor)
+                    webView.evaluateJavaScript(parent.reduceMotion ? script.replacingOccurrences(of: "'smooth'", with: "'instant'") : script)
+                }
+            }
+            if let progress = parent.scrollProgress, progress != lastProgress {
+                lastProgress = progress
+                webView.evaluateJavaScript("window.touchMarkdown.scrollTo(\(Double(progress)));")
+            }
+            if lastSearch != parent.searchQuery || lastSearchRevision != parent.searchRevision {
+                lastSearch = parent.searchQuery
+                lastSearchRevision = parent.searchRevision
+                let config = WKFindConfiguration()
+                config.caseSensitive = false
+                config.wraps = true
+                config.backwards = parent.searchesBackwards
+                webView.find(parent.searchQuery, configuration: config) { [weak self] result in
+                    guard let self, !parent.searchQuery.isEmpty else { return }
+                    parent.onStatus(result.matchFound ? "已定位匹配内容" : "没有找到匹配内容")
+                }
+            }
         }
 
-        func userContentController(
-            _ userContentController: WKUserContentController,
-            didReceive message: WKScriptMessage
-        ) {
-            guard message.name == MarkdownPreviewOutlineBridge.messageName else { return }
-            onRenderedHeadings(MarkdownPreviewOutlineBridge.headings(from: message.body))
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.frameInfo.isMainFrame else { return }
+            if message.name == MarkdownPreviewOutlineBridge.messageName {
+                parent.onRenderedHeadings(MarkdownPreviewOutlineBridge.headings(from: message.body))
+            } else if let value = message.body as? [String: Any] {
+                switch value["action"] as? String {
+                case "ready": ready = true; update()
+                case "activeHeading": parent.onActiveHeading(value["anchor"] as? String)
+                case "copy":
+                    if let text = value["text"] as? String {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                    }
+                case "rendered": break
+                case "renderError": parent.onStatus("预览失败：\(value["message"] as? String ?? "未知渲染错误")")
+                default: break
+                }
+            }
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+            guard navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url else {
+                decisionHandler(.allow)
+                return
+            }
+            decisionHandler(.cancel)
+            if ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") {
+                NSWorkspace.shared.open(url)
+            } else if url.scheme == "touch-markdown" || url.isFileURL {
+                let file = URL(fileURLWithPath: url.path)
+                if MarkdownDocuments.accepts(file) {
+                    if !parent.onOpenDocument(file) { parent.onStatus("无法打开链接的 Markdown 文档。") }
+                } else {
+                    parent.onStatus("此链接不是 Markdown 文档。")
+                }
+            }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            hasFinishedLoadingCurrentDocument = true
-            scrollIfNeeded(in: webView)
-        }
-
-        func requestScroll(to anchor: String?, in webView: WKWebView) {
-            guard requestedScrollAnchor != anchor else { return }
-            requestedScrollAnchor = anchor
-            scrollIfNeeded(in: webView)
-        }
-
-        private func scrollIfNeeded(in webView: WKWebView) {
-            guard hasFinishedLoadingCurrentDocument, let requestedScrollAnchor else { return }
-            webView.evaluateJavaScript(
-                MarkdownPreviewOutlineBridge.scrollToHeadingScript(anchor: requestedScrollAnchor)
-            )
-        }
-    }
-}
-
-private enum MarkdownHTMLRenderer {
-    static func document(source: String, palette: MarkdownWebPreviewPalette) -> String {
-        let body = MarkdownBlock.parse(source).map(render).joined(separator: "\n")
-        return """
-        <!doctype html>
-        <html lang="zh-CN">
-        <head>
-          <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1">
-          <style>
-            :root {
-              color-scheme: light dark;
-              --text: \(palette.primaryText);
-              --secondary: \(palette.secondaryText);
-              --weak: \(palette.weakText);
-              --accent: \(palette.accent);
-              --surface: \(palette.surface);
-              --border: \(palette.border);
+            // 脚本资源丢失时显示可诊断状态，避免一张无法解释的空白页。
+            webView.evaluateJavaScript("typeof window.touchMarkdown === 'object'") { [weak self] value, error in
+                if error != nil || (value as? Bool) != true {
+                    self?.parent.onStatus("预览资源未能加载，请重新打开文档或重新安装应用。")
+                }
             }
-            * { box-sizing: border-box; }
-            html { scroll-behavior: smooth; }
-            body {
-              margin: 0;
-              padding: 30px 34px 48px;
-              background: transparent;
-              color: var(--text);
-              font: 14px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-              line-height: 1.62;
-              -webkit-font-smoothing: antialiased;
-            }
-            h1, h2, h3, h4, h5, h6 { scroll-margin-top: 24px; color: var(--text); line-height: 1.22; }
-            h1 { font-size: 25px; margin: 0 0 22px; }
-            h2 { font-size: 19px; margin: 34px 0 14px; }
-            h3 { font-size: 16px; margin: 28px 0 12px; }
-            h4 { font-size: 14px; margin: 24px 0 10px; }
-            h5, h6 { font-size: 13px; margin: 20px 0 9px; }
-            p { margin: 0 0 15px; color: var(--text); }
-            ul, ol { margin: 0 0 15px; padding-left: 24px; }
-            li { margin: 5px 0; }
-            li::marker { color: var(--accent); }
-            blockquote { margin: 18px 0; padding: 4px 0 4px 13px; border-left: 3px solid var(--accent); color: var(--secondary); font-style: italic; }
-            pre { margin: 18px 0; padding: 13px; overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
-            code { font: 12.5px "SF Mono", Menlo, monospace; }
-            p code, li code { padding: 2px 4px; border-radius: 4px; background: var(--surface); }
-            hr { border: 0; border-top: 1px solid var(--border); margin: 22px 0; }
-          </style>
-        </head>
-        <body>
-        \(body)
-        <script>\(MarkdownPreviewOutlineBridge.observationScript)</script>
-        </body>
-        </html>
-        """
-    }
-
-    private static func render(_ block: MarkdownBlock) -> String {
-        switch block {
-        case let .heading(level, text):
-            return "<h\(level)>\(inline(text))</h\(level)>"
-        case let .paragraph(text):
-            return "<p>\(inline(text))</p>"
-        case let .unorderedItem(text):
-            return "<ul><li>\(inline(text))</li></ul>"
-        case let .orderedItem(number, text):
-            return "<ol start=\"\(number)\"><li>\(inline(text))</li></ol>"
-        case let .quote(text):
-            return "<blockquote>\(inline(text))</blockquote>"
-        case let .code(language, source):
-            let className = language.isEmpty ? "" : " class=\"language-\(escapeAttribute(language))\""
-            return "<pre><code\(className)>\(escapeHTML(source))</code></pre>"
-        case .divider:
-            return "<hr>"
         }
-    }
 
-    private static func inline(_ value: String) -> String {
-        var rendered = escapeHTML(value)
-        rendered = replacing("\\*\\*(.+?)\\*\\*", in: rendered, with: "<strong>$1</strong>")
-        rendered = replacing("`([^`]+)`", in: rendered, with: "<code>$1</code>")
-        rendered = replacing("(?<!\\*)\\*([^*]+)\\*(?!\\*)", in: rendered, with: "<em>$1</em>")
-        return rendered
-    }
-
-    private static func escapeHTML(_ value: String) -> String {
-        value
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-            .replacingOccurrences(of: "'", with: "&#39;")
-    }
-
-    private static func escapeAttribute(_ value: String) -> String {
-        escapeHTML(value)
-    }
-
-    private static func replacing(_ pattern: String, in value: String, with template: String) -> String {
-        guard let expression = try? NSRegularExpression(pattern: pattern) else { return value }
-        let range = NSRange(value.startIndex..., in: value)
-        return expression.stringByReplacingMatches(in: value, range: range, withTemplate: template)
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            ready = false
+            lastPayload = nil
+            webView.loadHTMLString(MarkdownReaderPage.html, baseURL: MarkdownReaderPage.baseURL)
+        }
     }
 }

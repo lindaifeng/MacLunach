@@ -1,6 +1,7 @@
 import CryptoKit
 import CoreFoundation
 import Foundation
+import JavaScriptCore
 
 public enum ParserTool: String, CaseIterable, Identifiable, Sendable {
     case json
@@ -16,7 +17,7 @@ public enum ParserTool: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .json: "JSON 压缩转义"
         case .base64: "Base64 转码"
-        case .jwt: "JWT 加解密"
+        case .jwt: "JWT 解析与签名"
         case .jsonToYAML: "JSON 转 YAML"
         case .yamlToJSON: "YAML 转 JSON"
         case .javascript: "JS 压缩格式化"
@@ -26,10 +27,10 @@ public enum ParserTool: String, CaseIterable, Identifiable, Sendable {
     public var symbolName: String {
         switch self {
         case .json: "curlybraces"
-        case .base64: "textformat.abc"
-        case .jwt: "key.horizontal"
-        case .jsonToYAML: "doc.text"
-        case .yamlToJSON: "curlybraces.square"
+        case .base64: "arrow.triangle.2.circlepath"
+        case .jwt: "lock.shield"
+        case .jsonToYAML: "arrow.right.square"
+        case .yamlToJSON: "arrow.left.square"
         case .javascript: "chevron.left.forwardslash.chevron.right"
         }
     }
@@ -85,19 +86,23 @@ public enum ParserOperation: String, Identifiable, Sendable {
 
 public enum ParserTransformerError: LocalizedError, Equatable {
     case emptyInput
+    case inputTooLarge
     case invalidJSON
     case invalidBase64
     case invalidJWT
     case missingSecret
     case invalidYAML(String)
+    case invalidJavaScript(String)
 
     public var errorDescription: String? {
         switch self {
         case .emptyInput: "等待输入内容"
+        case .inputTooLarge: "输入超过 5 MiB，请缩小内容后重试。原输入已保留。"
         case .invalidJSON: "JSON 语法无效，请检查括号、引号或逗号。"
         case .invalidBase64: "Base64 内容无效，无法解码。"
         case .invalidJWT: "JWT 格式无效，应包含由两个点分隔的三段内容。"
         case .missingSecret: "生成 HS256 签名需要填写密钥。"
+        case let .invalidJavaScript(message): "JavaScript 转换失败：\(message)"
         case let .invalidYAML(message): "YAML 解析失败：\(message)"
         }
     }
@@ -110,6 +115,8 @@ public enum ParserTransformer {
         operation: ParserOperation,
         secret: String = ""
     ) throws -> String {
+        guard input.utf8.count <= 5 * 1024 * 1024 else { throw ParserTransformerError.inputTooLarge }
+        try Task.checkCancellation()
         guard !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ParserTransformerError.emptyInput
         }
@@ -122,13 +129,12 @@ public enum ParserTransformer {
         case .jwt:
             return try transformJWT(input, operation: operation, secret: secret)
         case .jsonToYAML:
-            return try YAMLCodec.encode(json: input)
+            _ = try jsonObject(input)
+            return try JavaScriptTransformer.shared.transform(input, operation: operation, tool: .jsonToYAML)
         case .yamlToJSON:
-            return try YAMLCodec.decodeToJSON(input)
+            return try JavaScriptTransformer.shared.transform(input, operation: operation, tool: .yamlToJSON)
         case .javascript:
-            return operation == .minify
-                ? JavaScriptTransformer.minify(input)
-                : JavaScriptTransformer.format(input)
+            return try JavaScriptTransformer.shared.transform(input, operation: operation)
         }
     }
 
@@ -149,9 +155,9 @@ public enum ParserTransformer {
             return minifyJSONWithoutReencoding(input)
         default:
             let object = normalizedJSONValue(try jsonObject(input))
-            let data = try JSONSerialization.data(
-                withJSONObject: object,
-                options: [.prettyPrinted, .withoutEscapingSlashes]
+            let data = try serializeJSONData(
+                object,
+                options: [.prettyPrinted, .withoutEscapingSlashes, .fragmentsAllowed]
             )
             return String(decoding: data, as: UTF8.self)
         }
@@ -187,7 +193,8 @@ public enum ParserTransformer {
     private static func transformBase64(_ input: String, operation: ParserOperation) throws -> String {
         if operation == .decode {
             let compact = input.filter { !$0.isWhitespace }
-            guard let data = Data(base64Encoded: compact),
+            guard !compact.isEmpty,
+                  let data = Data(base64Encoded: compact) ?? base64URLData(compact),
                   let output = String(data: data, encoding: .utf8) else {
                 throw ParserTransformerError.invalidBase64
             }
@@ -203,11 +210,13 @@ public enum ParserTransformer {
     ) throws -> String {
         if operation == .signHS256 {
             guard !secret.isEmpty else { throw ParserTransformerError.missingSecret }
-            _ = try jsonObject(input)
             let header = #"{"alg":"HS256","typ":"JWT"}"#
             let headerPart = base64URL(Data(header.utf8))
-            let payloadObject = try jsonObject(input)
-            let payloadData = try JSONSerialization.data(withJSONObject: payloadObject, options: [])
+            let payloadObject = normalizedJSONValue(try jsonObject(input))
+            guard payloadObject is [String: Any] else {
+                throw ParserTransformerError.invalidJSON
+            }
+            let payloadData = try serializeJSONData(payloadObject, options: [])
             let payloadPart = base64URL(payloadData)
             let signingInput = "\(headerPart).\(payloadPart)"
             let key = SymmetricKey(data: Data(secret.utf8))
@@ -215,8 +224,12 @@ public enum ParserTransformer {
             return "\(signingInput).\(base64URL(Data(signature)))"
         }
 
-        let parts = input.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".")
+        let parts = input
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3,
+              !parts[0].isEmpty,
+              !parts[1].isEmpty,
               let headerData = base64URLData(String(parts[0])),
               let payloadData = base64URLData(String(parts[1])),
               let header = try? JSONSerialization.jsonObject(with: headerData),
@@ -226,7 +239,8 @@ public enum ParserTransformer {
         var object: [String: Any] = [
             "header": normalizedJSONValue(header),
             "payload": normalizedJSONValue(payload),
-            "signature": String(parts[2])
+            "signature": String(parts[2]),
+            "verificationStatus": "未验签：解析不代表内容可信；签名不会隐藏 Payload"
         ]
         if !secret.isEmpty {
             let signature = base64URLData(String(parts[2]))
@@ -234,6 +248,7 @@ public enum ParserTransformer {
             let key = SymmetricKey(data: Data(secret.utf8))
             let signingInput = Data("\(parts[0]).\(parts[1])".utf8)
             let isValid = algorithm == "HS256"
+                && !parts[2].isEmpty
                 && signature.map {
                     HMAC<SHA256>.isValidAuthenticationCode(
                         $0,
@@ -241,12 +256,13 @@ public enum ParserTransformer {
                         using: key
                     )
                 } == true
+            object["verificationStatus"] = algorithm != "HS256" ? "不支持的验签算法" : (isValid ? "HS256 验签通过" : "HS256 验签失败")
             object["verification"] = [
                 "algorithm": algorithm ?? "unknown",
                 "valid": isValid
             ]
         }
-        let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .withoutEscapingSlashes])
+        let data = try serializeJSONData(object, options: [.prettyPrinted, .withoutEscapingSlashes])
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -258,7 +274,33 @@ public enum ParserTransformer {
         return object
     }
 
-    private static func normalizedJSONValue(_ value: Any) -> Any {
+    fileprivate static func serializeJSONData(
+        _ value: Any,
+        options: JSONSerialization.WritingOptions
+    ) throws -> Data {
+        guard isSerializableJSONValue(value, allowsFragment: options.contains(.fragmentsAllowed)) else {
+            throw ParserTransformerError.invalidJSON
+        }
+        return try JSONSerialization.data(withJSONObject: value, options: options)
+    }
+
+    private static func isSerializableJSONValue(_ value: Any, allowsFragment: Bool) -> Bool {
+        if JSONSerialization.isValidJSONObject(value) {
+            return true
+        }
+        guard allowsFragment else { return false }
+        if value is String || value is NSNull { return true }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() { return true }
+            if let decimal = number as? NSDecimalNumber, decimal == NSDecimalNumber.notANumber {
+                return false
+            }
+            return number.doubleValue.isFinite
+        }
+        return false
+    }
+
+    fileprivate static func normalizedJSONValue(_ value: Any) -> Any {
         if let dictionary = value as? [String: Any] {
             return dictionary.mapValues(normalizedJSONValue)
         }
@@ -267,7 +309,9 @@ public enum ParserTransformer {
         }
         if let number = value as? NSNumber,
            CFGetTypeID(number) != CFBooleanGetTypeID() {
-            return NSDecimalNumber(string: number.stringValue)
+            guard number.doubleValue.isFinite else { return number }
+            let decimal = NSDecimalNumber(string: number.stringValue)
+            return decimal == NSDecimalNumber.notANumber ? number : decimal
         }
         return value
     }
@@ -287,308 +331,38 @@ public enum ParserTransformer {
     }
 }
 
-private enum YAMLCodec {
-    static func encode(json: String) throws -> String {
-        guard let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
-            throw ParserTransformerError.invalidJSON
-        }
-        return render(object, indent: 0)
-    }
+/// JSContext 只能在锁内访问；用户代码只作为字符串参数，不在此执行。
+private final class JavaScriptTransformer: @unchecked Sendable {
+    static let shared = JavaScriptTransformer()
+    private let lock = NSLock()
+    private var context: JSContext?
 
-    static func decodeToJSON(_ yaml: String) throws -> String {
-        let lines = yaml.components(separatedBy: .newlines).enumerated().compactMap(YAMLLine.init)
-        guard !lines.isEmpty else { throw ParserTransformerError.emptyInput }
-        var index = 0
-        let object = try parseBlock(lines, index: &index, indent: lines[0].indent)
-        guard index == lines.count else {
-            throw ParserTransformerError.invalidYAML("第 \(lines[index].number) 行缩进不一致")
-        }
-        guard JSONSerialization.isValidJSONObject(object) else {
-            throw ParserTransformerError.invalidYAML("根节点必须是对象或数组")
-        }
-        let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .withoutEscapingSlashes])
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    private static func render(_ value: Any, indent: Int) -> String {
-        let padding = String(repeating: " ", count: indent)
-        if let dictionary = value as? [String: Any] {
-            return dictionary.keys.sorted().map { key in
-                let item = dictionary[key]!
-                if isContainer(item) {
-                    return "\(padding)\(quoteKey(key)):\n\(render(item, indent: indent + 2))"
-                }
-                return "\(padding)\(quoteKey(key)): \(scalar(item))"
-            }.joined(separator: "\n")
-        }
-        if let array = value as? [Any] {
-            return array.map { item in
-                if isContainer(item) {
-                    let nested = render(item, indent: indent + 2)
-                    let prefix = String(repeating: " ", count: indent + 2)
-                    let firstAdjusted = nested.hasPrefix(prefix)
-                        ? String(nested.dropFirst(prefix.count))
-                        : nested
-                    return "\(padding)- \(firstAdjusted)"
-                }
-                return "\(padding)- \(scalar(item))"
-            }.joined(separator: "\n")
-        }
-        return "\(padding)\(scalar(value))"
-    }
-
-    private static func parseBlock(_ lines: [YAMLLine], index: inout Int, indent: Int) throws -> Any {
-        guard index < lines.count, lines[index].indent == indent else {
-            throw ParserTransformerError.invalidYAML("缺少缩进内容")
-        }
-        return lines[index].content.hasPrefix("- ") || lines[index].content == "-"
-            ? try parseArray(lines, index: &index, indent: indent)
-            : try parseMapping(lines, index: &index, indent: indent)
-    }
-
-    private static func parseMapping(_ lines: [YAMLLine], index: inout Int, indent: Int) throws -> [String: Any] {
-        var result: [String: Any] = [:]
-        while index < lines.count, lines[index].indent == indent, !lines[index].content.hasPrefix("- ") {
-            let line = lines[index]
-            guard let colon = line.content.firstIndex(of: ":") else {
-                throw ParserTransformerError.invalidYAML("第 \(line.number) 行缺少冒号")
+    func transform(_ input: String, operation: ParserOperation, tool: ParserTool = .javascript) throws -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        if context == nil {
+            guard let url = Bundle.module.url(forResource: "parser", withExtension: "js", subdirectory: "Resources"),
+                  let runtime = JSContext() else {
+                throw ParserTransformerError.invalidJavaScript("离线解析资源不可用，请重新安装应用。")
             }
-            let key = unquote(String(line.content[..<colon]).trimmingCharacters(in: .whitespaces))
-            let remainder = String(line.content[line.content.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            index += 1
-            if remainder.isEmpty {
-                guard index < lines.count, lines[index].indent > indent else {
-                    result[key] = NSNull()
-                    continue
-                }
-                result[key] = try parseBlock(lines, index: &index, indent: lines[index].indent)
-            } else {
-                result[key] = parseScalar(remainder)
+            runtime.evaluateScript(try String(contentsOf: url, encoding: .utf8))
+            guard runtime.exception == nil else {
+                throw ParserTransformerError.invalidJavaScript("离线解析资源无法载入。")
             }
+            context = runtime
         }
-        return result
-    }
-
-    private static func parseArray(_ lines: [YAMLLine], index: inout Int, indent: Int) throws -> [Any] {
-        var result: [Any] = []
-        while index < lines.count, lines[index].indent == indent {
-            let line = lines[index]
-            guard line.content == "-" || line.content.hasPrefix("- ") else { break }
-            let remainder = String(line.content.dropFirst()).trimmingCharacters(in: .whitespaces)
-            index += 1
-            if remainder.isEmpty {
-                guard index < lines.count, lines[index].indent > indent else {
-                    result.append(NSNull())
-                    continue
-                }
-                result.append(try parseBlock(lines, index: &index, indent: lines[index].indent))
-            } else if let colon = remainder.firstIndex(of: ":") {
-                let key = unquote(String(remainder[..<colon]).trimmingCharacters(in: .whitespaces))
-                let valueText = String(remainder[remainder.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                var object: [String: Any] = [key: valueText.isEmpty ? NSNull() : parseScalar(valueText)]
-                if index < lines.count, lines[index].indent > indent,
-                   let nested = try parseBlock(lines, index: &index, indent: lines[index].indent) as? [String: Any] {
-                    object.merge(nested) { current, _ in current }
-                }
-                result.append(object)
-            } else {
-                result.append(parseScalar(remainder))
-            }
+        guard let context else { throw ParserTransformerError.invalidJavaScript("解析器不可用。") }
+        context.exception = nil
+        let function = context.objectForKeyedSubscript("TouchParser")?.forProperty("transform")
+        let result = function?.call(withArguments: [input, operation == .minify ? "minify" : "format", tool.rawValue])
+        if let exception = context.exception {
+            let message = exception.toString() ?? "语法无效"
+            context.exception = nil
+            throw tool == .javascript ? ParserTransformerError.invalidJavaScript(message) : ParserTransformerError.invalidYAML(message)
         }
-        return result
-    }
-
-    private static func parseScalar(_ text: String) -> Any {
-        let lower = text.lowercased()
-        if lower == "null" || text == "~" { return NSNull() }
-        if lower == "true" { return true }
-        if lower == "false" { return false }
-        if let integer = Int64(text) { return integer }
-        if let double = Double(text) { return double }
-        if (text.hasPrefix("[") && text.hasSuffix("]")) || (text.hasPrefix("{") && text.hasSuffix("}")),
-           let data = text.data(using: .utf8),
-           let value = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
-            return value
+        guard let result, !result.isUndefined, let output = result.toString() else {
+            throw ParserTransformerError.invalidJavaScript("未生成结果。")
         }
-        return unquote(text)
-    }
-
-    private static func scalar(_ value: Any) -> String {
-        if value is NSNull { return "null" }
-        if let number = value as? NSNumber {
-            if CFGetTypeID(number) == CFBooleanGetTypeID() {
-                return number.boolValue ? "true" : "false"
-            }
-            return number.stringValue
-        }
-        let string = String(describing: value)
-        let safe = string.range(of: #"^[A-Za-z0-9_./-]+$"#, options: .regularExpression) != nil
-            && !["null", "true", "false", "~"].contains(string.lowercased())
-        if safe { return string }
-        let data = try? JSONEncoder().encode(string)
-        return data.map { String(decoding: $0, as: UTF8.self) } ?? "\"\(string)\""
-    }
-
-    private static func isContainer(_ value: Any) -> Bool {
-        value is [String: Any] || value is [Any]
-    }
-
-    private static func quoteKey(_ key: String) -> String {
-        key.range(of: #"^[A-Za-z_][A-Za-z0-9_-]*$"#, options: .regularExpression) != nil
-            ? key
-            : scalar(key)
-    }
-
-    private static func unquote(_ text: String) -> String {
-        guard text.count >= 2 else { return text }
-        if text.hasPrefix("\"") && text.hasSuffix("\""),
-           let data = text.data(using: .utf8),
-           let value = try? JSONDecoder().decode(String.self, from: data) {
-            return value
-        }
-        if text.hasPrefix("'") && text.hasSuffix("'") {
-            return String(text.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
-        }
-        return text
-    }
-}
-
-private struct YAMLLine {
-    let number: Int
-    let indent: Int
-    let content: String
-
-    init?(_ pair: (offset: Int, element: String)) {
-        let raw = pair.element.replacingOccurrences(of: "\t", with: "  ")
-        let trimmed = raw.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return nil }
-        number = pair.offset + 1
-        indent = raw.prefix { $0 == " " }.count
-        content = trimmed
-    }
-
-}
-
-private enum JavaScriptTransformer {
-    static func minify(_ source: String) -> String {
-        var output = ""
-        var index = source.startIndex
-        var quote: Character?
-        var escaped = false
-        var pendingSpace = false
-
-        while index < source.endIndex {
-            let character = source[index]
-            let next = source.index(after: index)
-            let nextCharacter = next < source.endIndex ? source[next] : nil
-
-            if let activeQuote = quote {
-                output.append(character)
-                if escaped {
-                    escaped = false
-                } else if character == "\\" {
-                    escaped = true
-                } else if character == activeQuote {
-                    quote = nil
-                }
-                index = next
-                continue
-            }
-
-            if character == "\"" || character == "'" || character == "`" {
-                appendPendingSpace(&output, pending: &pendingSpace, before: character)
-                quote = character
-                output.append(character)
-                index = next
-                continue
-            }
-            if character == "/", nextCharacter == "/" {
-                index = source.index(after: next)
-                while index < source.endIndex, source[index] != "\n" { index = source.index(after: index) }
-                pendingSpace = true
-                continue
-            }
-            if character == "/", nextCharacter == "*" {
-                index = source.index(after: next)
-                while index < source.endIndex {
-                    let after = source.index(after: index)
-                    if source[index] == "*", after < source.endIndex, source[after] == "/" {
-                        index = source.index(after: after)
-                        break
-                    }
-                    index = after
-                }
-                pendingSpace = true
-                continue
-            }
-            if character.isWhitespace {
-                pendingSpace = true
-                index = next
-                continue
-            }
-            appendPendingSpace(&output, pending: &pendingSpace, before: character)
-            output.append(character)
-            index = next
-        }
-        return output.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    static func format(_ source: String) -> String {
-        let compact = minify(source)
-        var output = ""
-        var indent = 0
-        var quote: Character?
-        var escaped = false
-
-        for character in compact {
-            if let activeQuote = quote {
-                output.append(character)
-                if escaped { escaped = false }
-                else if character == "\\" { escaped = true }
-                else if character == activeQuote { quote = nil }
-                continue
-            }
-            if character == "\"" || character == "'" || character == "`" {
-                quote = character
-                output.append(character)
-            } else if character == "{" {
-                output.append(character)
-                indent += 1
-                newline(&output, indent: indent)
-            } else if character == "}" {
-                indent = max(0, indent - 1)
-                trimTrailingSpace(&output)
-                if !output.hasSuffix("\n") { newline(&output, indent: indent) }
-                output.append(character)
-            } else if character == ";" {
-                output.append(character)
-                newline(&output, indent: indent)
-            } else if character == "," {
-                output.append(character)
-                if indent > 0 { newline(&output, indent: indent) } else { output.append(" ") }
-            } else {
-                output.append(character)
-            }
-        }
-        return output.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func appendPendingSpace(_ output: inout String, pending: inout Bool, before: Character) {
-        defer { pending = false }
-        guard pending, let last = output.last,
-              (last.isLetter || last.isNumber || last == "_" || last == "$") &&
-              (before.isLetter || before.isNumber || before == "_" || before == "$") else { return }
-        output.append(" ")
-    }
-
-    private static func newline(_ output: inout String, indent: Int) {
-        trimTrailingSpace(&output)
-        output.append("\n")
-        output.append(String(repeating: "  ", count: indent))
-    }
-
-    private static func trimTrailingSpace(_ output: inout String) {
-        while output.last == " " { output.removeLast() }
+        return output
     }
 }

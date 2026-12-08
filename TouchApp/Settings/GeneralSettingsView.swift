@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import ApplicationServices
 import EventKit
 @preconcurrency import FinderSync
 import ScreenshotFeature
@@ -9,17 +10,44 @@ import TouchFeatureAPI
 import UserNotifications
 
 @MainActor
-private final class NotificationPermissionState: ObservableObject {
+final class NotificationPermissionState: ObservableObject {
+    typealias StatusProvider = @Sendable () async -> UNAuthorizationStatus
     @Published private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
+    private let statusProvider: StatusProvider
+    private var refreshTask: Task<Void, Never>?
 
-    func refresh() {
-        // macOS 15.3 的 getNotificationSettings 回调会在系统私有队列触发
-        // Swift 并发隔离断言。权限页不得在出现或从系统设置返回时调用它；
-        // 用户在本应用主动请求通知后，再由 requestAuthorization 的结果更新状态。
+    init(statusProvider: @escaping StatusProvider = NotificationPermissionState.systemStatus) {
+        self.statusProvider = statusProvider
     }
 
-    func update(granted: Bool) {
-        authorizationStatus = granted ? .authorized : .denied
+    @discardableResult
+    func refresh() -> Task<Void, Never> {
+        refreshTask?.cancel()
+        let task = Task { [weak self, statusProvider] in
+            let status = await statusProvider()
+            guard !Task.isCancelled else { return }
+            self?.authorizationStatus = status
+        }
+        refreshTask = task
+        return task
+    }
+
+    // 回调在系统私有队列执行，不能继承 MainActor 闭包隔离；只传回 Sendable 枚举。
+    nonisolated static func systemStatus() async -> UNAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                continuation.resume(returning: settings.authorizationStatus)
+            }
+        }
+    }
+
+    nonisolated static func requestSystemAuthorization() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            }
+        }
     }
 }
 
@@ -31,9 +59,11 @@ struct GeneralSettingsView: View {
     @State private var isFinderExtensionEnabled = false
     @State private var calendarAuthorizationStatus = EKEventStore.authorizationStatus(for: .event)
     @State private var calendarPermissionMessage: String?
+    @State private var notificationPermissionMessage: String?
     @State private var launcherShortcut = LauncherShortcutPreferences.load()
     @State private var launcherShortcutError: String?
-    @State private var launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
+    @State private var launchAtLoginStatus: SMAppService.Status = .notRegistered
+    @State private var launchAtLoginEnabled = false
     @State private var launchAtLoginMessage: String?
     @State private var isAccessibilityTrusted = AXIsProcessTrusted()
     @StateObject private var notificationPermissionState = NotificationPermissionState()
@@ -83,7 +113,7 @@ struct GeneralSettingsView: View {
     private var subtitle: String {
         switch section {
         case .general: "启动、快捷键与搜索行为"
-        case .appearance: "选择一念的工作界面材质与色彩"
+        case .appearance: "选择配色方案，并调整窗口不透明度"
         case .permissions: "统一管理各功能区所需的系统授权"
         case .update: "保持应用处于最新状态"
         case .privacy: "所有数据默认只保留在本机"
@@ -93,22 +123,37 @@ struct GeneralSettingsView: View {
     }
 
     private var generalContent: some View {
+        VStack(alignment: .leading, spacing: 22) {
         SettingsCard(theme: theme) {
             ShortcutRecorderView(
                 title: "启动器呼出快捷键",
                 detail: "使用一个修饰键与一个主键全局呼出",
                 requiresExactlyOneModifier: true,
                 shortcut: launcherShortcut,
-                errorMessage: launcherShortcutError,
+                errorMessage: launcherShortcutError ?? featureStore.launcherShortcutRegistrationError,
                 theme: theme
             ) { shortcut in
                 launcherShortcutError = featureStore.validateLauncherShortcut(shortcut)
                 if launcherShortcutError == nil {
                     launcherShortcut = shortcut
+                    featureStore.setLauncherShortcutRegistrationError(nil)
                     LauncherShortcutPreferences.save(shortcut)
+                    launcherShortcut = LauncherShortcutPreferences.load()
                 }
             }
             .accessibilityIdentifier("settings.launcher-shortcut")
+        }
+        VStack(alignment: .leading, spacing: 12) {
+            Text("呼出后即可输入")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(theme.text.primary.color)
+            Text("每次呼出会回到应用搜索，并将焦点放在输入框。再次按下呼出快捷键可收起启动器，Esc 可清空搜索或关闭面板。")
+            Text("按 Tab 切换应用、文件与功能搜索。输入框中的单键用于搜索；功能区的 Option + 字母组合仍可直接执行对应功能。")
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(theme.text.secondary.color)
+        .fixedSize(horizontal: false, vertical: true)
+        .lineSpacing(5)
         }
     }
 
@@ -120,27 +165,45 @@ struct GeneralSettingsView: View {
     }
 
     private func updateLaunchAtLogin(_ enabled: Bool) {
-        do {
-            if enabled {
-                if SMAppService.mainApp.status != .enabled {
-                    try SMAppService.mainApp.register()
+        Task.detached(priority: .userInitiated) {
+            do {
+                if enabled {
+                    if SMAppService.mainApp.status != .enabled {
+                        try SMAppService.mainApp.register()
+                    }
+                } else if SMAppService.mainApp.status != .notRegistered {
+                    try await SMAppService.mainApp.unregister()
                 }
-            } else if SMAppService.mainApp.status != .notRegistered {
-                try SMAppService.mainApp.unregister()
+                let status = SMAppService.mainApp.status
+                await MainActor.run {
+                    self.launchAtLoginStatus = status
+                    self.launchAtLoginEnabled = status == .enabled
+                    self.updateLaunchAtLoginMessage(status: status)
+                }
+            } catch {
+                let status = SMAppService.mainApp.status
+                await MainActor.run {
+                    self.launchAtLoginStatus = status
+                    self.launchAtLoginEnabled = status == .enabled
+                    self.launchAtLoginMessage = "自启设置失败：\(error.localizedDescription)"
+                }
             }
-            refreshLaunchAtLoginState()
-        } catch {
-            launchAtLoginMessage = "自启设置失败：\(error.localizedDescription)"
-            refreshLaunchAtLoginState(preservingMessage: true)
         }
     }
 
     private func refreshLaunchAtLoginState(preservingMessage: Bool = false) {
-        let status = SMAppService.mainApp.status
-        // `.requiresApproval` only means the registration request is pending in
-        // System Settings. It must not be presented as an enabled login item.
-        launchAtLoginEnabled = status == .enabled
-        guard !preservingMessage else { return }
+        Task.detached(priority: .userInitiated) {
+            let status = SMAppService.mainApp.status
+            await MainActor.run {
+                self.launchAtLoginStatus = status
+                self.launchAtLoginEnabled = status == .enabled
+                guard !preservingMessage else { return }
+                self.updateLaunchAtLoginMessage(status: status)
+            }
+        }
+    }
+
+    private func updateLaunchAtLoginMessage(status: SMAppService.Status) {
         switch status {
         case .requiresApproval:
             launchAtLoginMessage = "请在“系统设置 → 通用 → 登录项”中允许一念"
@@ -156,8 +219,11 @@ struct GeneralSettingsView: View {
     private var appearanceContent: some View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 11) {
-                SettingsSectionTitle("主题", detail: "切换后会立即应用到启动器和设置窗口。", theme: theme)
-                HStack(spacing: 10) {
+                SettingsSectionTitle("配色", detail: "三套配色，各有深色与浅色；切换后立即生效。", theme: theme)
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3),
+                    spacing: 10
+                ) {
                     ForEach(ThemeRegistry.shared.allDefinitions) { option in
                         themeOption(option)
                     }
@@ -173,13 +239,13 @@ struct GeneralSettingsView: View {
                 SettingsCard(theme: theme) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 12) {
-                            Label("主题色", systemImage: "circle.lefthalf.filled")
+                            Label("窗口不透明度", systemImage: "circle.lefthalf.filled")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(theme.text.primary.color)
                             Spacer()
                             Text(themeColorOpacityPercentage)
                                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(theme.accent.color)
+                                .foregroundStyle(theme.interactiveAccent.color)
                                 .accessibilityIdentifier("settings.theme.opacity.value")
                         }
 
@@ -189,7 +255,7 @@ struct GeneralSettingsView: View {
                             step: 0.01,
                             theme: theme
                         )
-                        .accessibilityLabel("主题色不透明度")
+                        .accessibilityLabel("窗口不透明度")
                         .accessibilityValue(themeColorOpacityPercentage)
                         .accessibilityIdentifier("settings.theme.opacity")
                     }
@@ -211,6 +277,7 @@ struct GeneralSettingsView: View {
 
     private func themeOption(_ option: ThemeDefinition) -> some View {
         let isSelected = themeStore.theme == option.id
+        let accentColor = theme.interactiveAccent.color
         return Button {
             themeStore.select(option.id)
         } label: {
@@ -238,10 +305,10 @@ struct GeneralSettingsView: View {
             }
             .padding(9)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isSelected ? theme.accent.color.opacity(0.12) : theme.card.fill.color, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .background(isSelected ? accentColor.opacity(0.12) : theme.card.fill.color, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .stroke(isSelected ? theme.accent.color : theme.card.border.color, lineWidth: isSelected ? 1.5 : 1)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(isSelected ? accentColor : theme.card.border.color, lineWidth: isSelected ? 1.5 : 1)
             }
         }
         .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: false))
@@ -250,25 +317,29 @@ struct GeneralSettingsView: View {
     }
 
     private func themeTitle(_ option: ThemeDefinition) -> String {
-        switch option.id {
-        case .defaultGlass: "默认"
-        case .night: "黑夜"
-        case .graphite: "石墨灰"
-        case .day: "白天"
+        switch option.id.family {
+        case .glacier: "钛灰 × 冰川蓝"
+        case .bronze: "暖石 × 古铜"
+        case .sage: "墨岩 × 鼠尾草"
         }
     }
 
     private func themeDescription(_ option: ThemeDefinition) -> String {
-        switch option.id {
-        case .defaultGlass: "高级毛玻璃"
-        case .night: "沉浸深色"
-        case .graphite: "中性深灰"
-        case .day: "清爽浅色"
-        }
+        option.id.isDark ? "深色" : "浅色"
     }
 
     private var permissionsContent: some View {
         VStack(spacing: 13) {
+            HStack {
+                Text("授权变更后可点击右侧重新检测，立即同步各功能状态。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(theme.text.secondary.color)
+                Spacer(minLength: 12)
+                SettingsActionButton("重新检测", symbol: "arrow.clockwise", theme: theme, compact: true) {
+                    refreshPermissions()
+                }
+                .accessibilityIdentifier("settings.permissions.refresh")
+            }
             screenRecordingPermissionCard
             accessibilityPermissionCard
             calendarPermissionCard
@@ -289,9 +360,9 @@ struct GeneralSettingsView: View {
             HStack(spacing: 11) {
                 Image(systemName: isScreenRecordingAuthorized ? "checkmark.shield.fill" : "lock.trianglebadge.exclamationmark")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(isScreenRecordingAuthorized ? .green : theme.text.permission.color)
+                    .foregroundStyle(isScreenRecordingAuthorized ? theme.text.success.color : theme.text.permission.color)
                     .frame(width: 34, height: 34)
-                    .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text("屏幕录制")
@@ -306,11 +377,11 @@ struct GeneralSettingsView: View {
 
                 Text(screenRecordingPermissionTitle)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isScreenRecordingAuthorized ? .green : theme.text.permission.color)
+                    .foregroundStyle(isScreenRecordingAuthorized ? theme.text.success.color : theme.text.permission.color)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background(
-                        (isScreenRecordingAuthorized ? Color.green : theme.text.permission.color).opacity(0.10),
+                        (isScreenRecordingAuthorized ? theme.text.success.color : theme.text.permission.color).opacity(0.10),
                         in: Capsule()
                     )
 
@@ -328,9 +399,9 @@ struct GeneralSettingsView: View {
             HStack(spacing: 11) {
                 Image(systemName: isFinderExtensionEnabled ? "checkmark.shield.fill" : "puzzlepiece.extension")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(isFinderExtensionEnabled ? .green : theme.text.permission.color)
+                    .foregroundStyle(isFinderExtensionEnabled ? theme.text.success.color : theme.text.permission.color)
                     .frame(width: 34, height: 34)
-                    .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Finder 扩展")
@@ -345,11 +416,11 @@ struct GeneralSettingsView: View {
 
                 Text(isFinderExtensionEnabled ? "已启用" : "需要启用")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isFinderExtensionEnabled ? .green : theme.text.permission.color)
+                    .foregroundStyle(isFinderExtensionEnabled ? theme.text.success.color : theme.text.permission.color)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background(
-                        (isFinderExtensionEnabled ? Color.green : theme.text.permission.color).opacity(0.10),
+                        (isFinderExtensionEnabled ? theme.text.success.color : theme.text.permission.color).opacity(0.10),
                         in: Capsule()
                     )
 
@@ -367,14 +438,14 @@ struct GeneralSettingsView: View {
             HStack(spacing: 11) {
                 Image(systemName: isAccessibilityTrusted ? "checkmark.shield.fill" : "accessibility")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(isAccessibilityTrusted ? .green : theme.text.permission.color)
+                    .foregroundStyle(isAccessibilityTrusted ? theme.text.success.color : theme.text.permission.color)
                     .frame(width: 34, height: 34)
-                    .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 VStack(alignment: .leading, spacing: 3) {
                     Text("辅助功能")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(theme.text.primary.color)
-                    Text(isAccessibilityTrusted ? "全局快捷键等辅助功能已可使用" : "授权后可可靠响应全局快捷键与系统级交互")
+                    Text(isAccessibilityTrusted ? "可在访达新建文件或文件夹后自动编辑名称" : "授权后可在访达新建文件或文件夹后自动编辑名称")
                         .font(.system(size: 11))
                         .foregroundStyle(theme.text.secondary.color)
                 }
@@ -382,6 +453,9 @@ struct GeneralSettingsView: View {
                 permissionStatusBadge(isAccessibilityTrusted ? "已授权" : "需要启用", isAvailable: isAccessibilityTrusted)
                 if !isAccessibilityTrusted {
                     SettingsActionButton("系统设置", symbol: "accessibility", theme: theme, compact: true) {
+                        _ = AXIsProcessTrustedWithOptions([
+                            kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true
+                        ] as CFDictionary)
                         openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
                     }
                 }
@@ -397,7 +471,7 @@ struct GeneralSettingsView: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(theme.text.permission.color)
                     .frame(width: 34, height: 34)
-                    .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 VStack(alignment: .leading, spacing: 3) {
                     Text("完全磁盘访问")
                         .font(.system(size: 13, weight: .semibold))
@@ -422,9 +496,9 @@ struct GeneralSettingsView: View {
                 HStack(spacing: 11) {
                     Image(systemName: launchAtLoginEnabled ? "checkmark.shield.fill" : "power")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(launchAtLoginEnabled ? .green : theme.text.permission.color)
+                        .foregroundStyle(launchAtLoginEnabled ? theme.text.success.color : theme.text.permission.color)
                         .frame(width: 34, height: 34)
-                        .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     VStack(alignment: .leading, spacing: 3) {
                         Text("登录项")
                             .font(.system(size: 13, weight: .semibold))
@@ -435,7 +509,7 @@ struct GeneralSettingsView: View {
                     }
                     Spacer(minLength: 12)
                     permissionStatusBadge(launchAtLoginStatusTitle, isAvailable: launchAtLoginEnabled)
-                    if SMAppService.mainApp.status == .requiresApproval {
+                    if launchAtLoginStatus == .requiresApproval {
                         SettingsActionButton("系统设置", symbol: "gearshape", theme: theme, compact: true) {
                             openSystemSettings("x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
                         }
@@ -447,7 +521,7 @@ struct GeneralSettingsView: View {
                     isOn: launchAtLoginBinding,
                     theme: theme
                 )
-                .disabled(SMAppService.mainApp.status == .requiresApproval)
+                .disabled(launchAtLoginStatus == .requiresApproval)
                 .accessibilityIdentifier("settings.permissions.launch-at-login")
                 if let launchAtLoginMessage {
                     Text(launchAtLoginMessage)
@@ -460,7 +534,7 @@ struct GeneralSettingsView: View {
     }
 
     private var launchAtLoginStatusTitle: String {
-        switch SMAppService.mainApp.status {
+        switch launchAtLoginStatus {
         case .enabled: "已启用"
         case .requiresApproval: "需要批准"
         case .notRegistered: "未启用"
@@ -470,7 +544,7 @@ struct GeneralSettingsView: View {
     }
 
     private var launchAtLoginStatusDetail: String {
-        switch SMAppService.mainApp.status {
+        switch launchAtLoginStatus {
         case .enabled: "登录项已启用，可随时在此关闭"
         case .requiresApproval: "请在“系统设置 → 通用 → 登录项”中允许一念"
         case .notFound: "请将一念移到“应用程序”后重试"
@@ -482,11 +556,11 @@ struct GeneralSettingsView: View {
     private func permissionStatusBadge(_ title: String, isAvailable: Bool) -> some View {
         Text(title)
             .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(isAvailable ? .green : theme.text.permission.color)
+            .foregroundStyle(isAvailable ? theme.text.success.color : theme.text.permission.color)
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(
-                (isAvailable ? Color.green : theme.text.permission.color).opacity(0.10),
+                (isAvailable ? theme.text.success.color : theme.text.permission.color).opacity(0.10),
                 in: Capsule()
             )
     }
@@ -498,9 +572,9 @@ struct GeneralSettingsView: View {
                 HStack(spacing: 11) {
                     Image(systemName: authorized ? "checkmark.shield.fill" : "calendar.badge.exclamationmark")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(authorized ? .green : theme.text.permission.color)
+                        .foregroundStyle(authorized ? theme.text.success.color : theme.text.permission.color)
                         .frame(width: 34, height: 34)
-                        .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     VStack(alignment: .leading, spacing: 3) {
                         Text("日历")
                             .font(.system(size: 13, weight: .semibold))
@@ -614,12 +688,25 @@ struct GeneralSettingsView: View {
 
     private func refreshPermissions() {
         screenshotEnvironment.refreshPermissionState()
-        isAccessibilityTrusted = AXIsProcessTrusted()
-        isFinderExtensionEnabled = FIFinderSyncController.isExtensionEnabled
-        calendarAuthorizationStatus = EKEventStore.authorizationStatus(for: .event)
         notificationPermissionState.refresh()
-        refreshLaunchAtLoginState()
-        Task { await featureStore.retry(FeatureConfigurationStore.screenshotID) }
+        searchEnvironment.refreshFileAccess()
+
+        Task.detached(priority: .userInitiated) {
+            let status = SMAppService.mainApp.status
+            let finderEnabled = FIFinderSyncController.isExtensionEnabled
+            let axTrusted = AXIsProcessTrusted()
+            let calStatus = EKEventStore.authorizationStatus(for: .event)
+
+            await MainActor.run {
+                self.launchAtLoginStatus = status
+                self.launchAtLoginEnabled = status == .enabled
+                self.isFinderExtensionEnabled = finderEnabled
+                self.isAccessibilityTrusted = axTrusted
+                self.calendarAuthorizationStatus = calStatus
+                self.updateLaunchAtLoginMessage(status: status)
+            }
+        }
+        Task { await featureStore.refreshRestrictedPlugins() }
     }
 
     private var notificationPermissionCard: some View {
@@ -629,16 +716,16 @@ struct GeneralSettingsView: View {
             HStack(spacing: 11) {
                 Image(systemName: authorized ? "checkmark.shield.fill" : "bell.badge")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(authorized ? .green : theme.text.permission.color)
+                    .foregroundStyle(authorized ? theme.text.success.color : theme.text.permission.color)
                     .frame(width: 34, height: 34)
-                    .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 VStack(alignment: .leading, spacing: 3) {
                     Text("通知").font(.system(size: 13, weight: .semibold)).foregroundStyle(theme.text.primary.color)
                     Text(notificationPermissionDetail)
                         .font(.system(size: 11)).foregroundStyle(theme.text.secondary.color)
                 }
-                Spacer()
-                Text(notificationPermissionTitle).font(.system(size: 11, weight: .semibold)).foregroundStyle(authorized ? .green : theme.text.permission.color)
+                Spacer(minLength: 12)
+                permissionStatusBadge(notificationPermissionTitle, isAvailable: authorized)
                 if !authorized {
                     SettingsActionButton(notificationPermissionState.authorizationStatus == .notDetermined ? "请求" : "系统设置", symbol: "bell", theme: theme, compact: true) {
                         requestNotificationAccess()
@@ -655,16 +742,16 @@ struct GeneralSettingsView: View {
             HStack(spacing: 11) {
                 Image(systemName: fileAccessSymbol(for: state))
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(available ? .green : theme.text.permission.color)
+                    .foregroundStyle(available ? theme.text.success.color : theme.text.permission.color)
                     .frame(width: 34, height: 34)
-                    .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(theme.icon.container.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 VStack(alignment: .leading, spacing: 3) {
                     Text("文件与目录访问").font(.system(size: 13, weight: .semibold)).foregroundStyle(theme.text.primary.color)
                     Text(fileAccessDetail(for: state))
                         .font(.system(size: 11)).foregroundStyle(theme.text.secondary.color)
                 }
-                Spacer()
-                Text(fileAccessTitle(for: state)).font(.system(size: 11, weight: .semibold)).foregroundStyle(available ? .green : theme.text.permission.color)
+                Spacer(minLength: 12)
+                permissionStatusBadge(fileAccessTitle(for: state), isAvailable: available)
                 if !available {
                     SettingsActionButton("前往搜索", symbol: "folder", theme: theme, compact: true) {
                         NotificationCenter.default.post(name: .openTouchSettings, object: TouchSettingsDestination(section: .search))
@@ -684,7 +771,8 @@ struct GeneralSettingsView: View {
     }
 
     private var notificationPermissionDetail: String {
-        switch notificationPermissionState.authorizationStatus {
+        if let notificationPermissionMessage { return notificationPermissionMessage }
+        return switch notificationPermissionState.authorizationStatus {
         case .denied: "通知已被拒绝，可在系统设置中恢复"
         case .authorized, .provisional: "专注计时和任务提醒可正常送达"
         case .notDetermined: "授权后可接收专注计时和任务提醒"
@@ -694,10 +782,14 @@ struct GeneralSettingsView: View {
 
     private func requestNotificationAccess() {
         if notificationPermissionState.authorizationStatus == .notDetermined {
-            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
-                DispatchQueue.main.async {
-                    notificationPermissionState.update(granted: granted)
+            Task {
+                do {
+                    try await NotificationPermissionState.requestSystemAuthorization()
+                    notificationPermissionMessage = nil
+                } catch {
+                    notificationPermissionMessage = "通知授权请求失败：\(error.localizedDescription)，请重新检测或重试。"
                 }
+                notificationPermissionState.refresh()
             }
         } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications") {
             NSWorkspace.shared.open(url)
@@ -730,14 +822,39 @@ struct GeneralSettingsView: View {
         }
     }
 
+    private var appVersionString: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        if let build, !build.isEmpty, build != version {
+            return "\(version) (\(build))"
+        }
+        return version
+    }
+
     private var updateContent: some View {
         SettingsCard(theme: theme) {
-            VStack(spacing: 13) {
-                SettingsValueRow("当前版本", value: "0.1.0", theme: theme)
+            VStack(spacing: 14) {
+                SettingsValueRow("当前版本", value: appVersionString, theme: theme)
                 SettingsDivider(theme: theme)
-                Text("更新服务将在发布阶段启用；当前开发版本不提供无效的更新检查入口。")
-                    .font(.system(size: 11.5)).foregroundStyle(theme.text.secondary.color)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(theme.icon.neutral.color)
+                        .frame(width: 32, height: 32)
+                        .background(
+                            theme.shortcut.fill.color,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("暂未开放在线更新")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(theme.text.primary.color)
+                        Text("正式版发布后，新版本会在这里提示，并支持一键更新。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(theme.text.secondary.color)
+                    }
+                    Spacer(minLength: 0)
+                }
             }
         }
     }
@@ -782,15 +899,15 @@ struct GeneralSettingsView: View {
     private var aboutContent: some View {
         SettingsCard(theme: theme) {
             HStack(spacing: 14) {
-                BrandLogoView(size: 42)
+                BrandLogoView(size: 42, tint: theme.text.primary.color)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("一念")
                         .font(.custom("PingFangSC-Semibold", fixedSize: 18))
-                        .foregroundStyle(theme.icon.brandGradient.gradient)
+                        .foregroundStyle(theme.text.primary.color)
                     Text("所想即现")
                         .font(.custom("PingFangSC-Medium", fixedSize: 12.5))
                         .foregroundStyle(theme.text.secondary.color)
-                    Text("版本 0.1.0")
+                    Text("版本 \(appVersionString)")
                         .font(.system(size: 11))
                         .foregroundStyle(theme.text.weak.color)
                 }

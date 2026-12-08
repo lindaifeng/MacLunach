@@ -70,8 +70,32 @@ public struct ScreenshotHistoryQuery: Equatable, Sendable {
     }
 }
 
+/// 受 TTL 管理的临时产物记录。
+///
+/// 关闭历史且明确不保留文件时，捕获产物在主进程完成复制、标注、钉图之前不能被立即
+/// 删除，因此先登记为临时产物；到期后由 `ScreenshotRetentionController.sweepExpiredTransients`
+/// 统一清理，既不永久占用磁盘，也不影响本次会话的使用。
+public struct ScreenshotTransientRecord: Equatable, Sendable {
+    public var id: UUID
+    public var relativePath: String
+    public var thumbnailRelativePath: String?
+    public var expiresAt: Date
+
+    public init(
+        id: UUID,
+        relativePath: String,
+        thumbnailRelativePath: String? = nil,
+        expiresAt: Date
+    ) {
+        self.id = id
+        self.relativePath = relativePath
+        self.thumbnailRelativePath = thumbnailRelativePath
+        self.expiresAt = expiresAt
+    }
+}
+
 public actor ScreenshotHistoryStore {
-    public static let currentSchemaVersion = 2
+    public static let currentSchemaVersion = 3
 
     private let rootURL: URL
     private let databaseURL: URL
@@ -193,6 +217,86 @@ public actor ScreenshotHistoryStore {
         try bind(ocrSummary, to: statement, at: 13)
         sqlite3_bind_int64(statement, 14, sqlite3_int64(pinReferenceCount))
         guard sqlite3_step(statement) == SQLITE_DONE else { throw lastError() }
+    }
+
+    // MARK: - 受 TTL 管理的临时产物
+
+    public func registerTransient(
+        id: UUID,
+        relativePath: String,
+        thumbnailRelativePath: String? = nil,
+        expiresAt: Date
+    ) throws {
+        try validate(relativePath: relativePath)
+        if let thumbnailRelativePath { try validate(relativePath: thumbnailRelativePath) }
+        let statement = try prepare("""
+        INSERT INTO transient_artifacts (
+            id, relative_path, thumbnail_relative_path, expires_at
+        ) VALUES (?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            relative_path = excluded.relative_path,
+            thumbnail_relative_path = excluded.thumbnail_relative_path,
+            expires_at = excluded.expires_at
+        """)
+        defer { sqlite3_finalize(statement) }
+        try bind(id.uuidString.lowercased(), to: statement, at: 1)
+        try bind(relativePath, to: statement, at: 2)
+        try bindOptional(thumbnailRelativePath, to: statement, at: 3)
+        sqlite3_bind_double(statement, 4, expiresAt.timeIntervalSince1970)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw lastError() }
+    }
+
+    public func transientRecord(id: UUID) throws -> ScreenshotTransientRecord? {
+        let statement = try prepare("""
+        SELECT \(Self.transientSelectColumns) FROM transient_artifacts WHERE id = ? LIMIT 1
+        """)
+        defer { sqlite3_finalize(statement) }
+        try bind(id.uuidString.lowercased(), to: statement, at: 1)
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW: return try decodeTransient(from: statement)
+        case SQLITE_DONE: return nil
+        default: throw lastError()
+        }
+    }
+
+    public func expiredTransients(before date: Date, limit: Int = 100) throws -> [ScreenshotTransientRecord] {
+        let statement = try prepare("""
+        SELECT \(Self.transientSelectColumns) FROM transient_artifacts
+        WHERE expires_at <= ? ORDER BY expires_at ASC, id ASC LIMIT ?
+        """)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_double(statement, 1, date.timeIntervalSince1970)
+        sqlite3_bind_int64(statement, 2, sqlite3_int64(max(1, limit)))
+        var records: [ScreenshotTransientRecord] = []
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW: records.append(try decodeTransient(from: statement))
+            case SQLITE_DONE: return records
+            default: throw lastError()
+            }
+        }
+    }
+
+    public func removeTransients(ids: [UUID]) throws {
+        let uniqueIDs = Array(Set(ids))
+        guard !uniqueIDs.isEmpty else { return }
+        try transaction {
+            let statement = try prepare("DELETE FROM transient_artifacts WHERE id = ?")
+            defer { sqlite3_finalize(statement) }
+            for id in uniqueIDs {
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+                try bind(id.uuidString.lowercased(), to: statement, at: 1)
+                guard sqlite3_step(statement) == SQLITE_DONE else { throw lastError() }
+            }
+        }
+    }
+
+    public func transientCount() throws -> Int {
+        let statement = try prepare("SELECT COUNT(*) FROM transient_artifacts")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw lastError() }
+        return Int(sqlite3_column_int64(statement, 0))
     }
 
     public func updateOCRSummary(id: UUID, summary: String) throws {
@@ -378,6 +482,10 @@ public actor ScreenshotHistoryStore {
     pin_reference_count, deleted_at, trash_relative_path
     """
 
+    private static let transientSelectColumns = """
+    id, relative_path, thumbnail_relative_path, expires_at
+    """
+
     private static func openDatabase(at url: URL) throws -> OpaquePointer {
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
@@ -426,6 +534,18 @@ public actor ScreenshotHistoryStore {
                 CREATE INDEX history_deleted_at ON history_items(deleted_at);
                 CREATE INDEX history_point_size ON history_items(point_width, point_height);
                 PRAGMA user_version = 2;
+                """)
+            }
+            if version < 3 {
+                try execute(database, sql: """
+                CREATE TABLE transient_artifacts (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    thumbnail_relative_path TEXT,
+                    expires_at REAL NOT NULL
+                );
+                CREATE INDEX transient_expires_at ON transient_artifacts(expires_at);
+                PRAGMA user_version = 3;
                 """)
             }
             try execute(database, sql: "COMMIT")
@@ -568,6 +688,18 @@ public actor ScreenshotHistoryStore {
                 ? nil
                 : Date(timeIntervalSince1970: sqlite3_column_double(statement, 14)),
             trashRelativePath: optionalText(statement, 15)
+        )
+    }
+
+    private func decodeTransient(from statement: OpaquePointer) throws -> ScreenshotTransientRecord {
+        guard let id = UUID(uuidString: text(statement, 0)) else {
+            throw ScreenshotHistoryStoreError.executionFailed("invalid transient row")
+        }
+        return ScreenshotTransientRecord(
+            id: id,
+            relativePath: text(statement, 1),
+            thumbnailRelativePath: optionalText(statement, 2),
+            expiresAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 3))
         )
     }
 

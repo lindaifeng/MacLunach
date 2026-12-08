@@ -1,4 +1,5 @@
 import XCTest
+import UserNotifications
 import TouchCore
 @testable import 触达
 
@@ -10,33 +11,33 @@ final class ThemeRegistryTests: XCTestCase {
         XCTAssertEqual(Set(definitions.map(\.id)), Set(TouchTheme.allCases))
     }
 
-    func testDefinitionsKeepThemeSpecificSemanticValuesIsolated() {
+    func testFamiliesKeepDistinctAccentsAndDarkLightPairsDiffer() {
         let registry = ThemeRegistry.shared
-        let glass = registry.definition(for: .defaultGlass)
-        let night = registry.definition(for: .night)
-        let graphite = registry.definition(for: .graphite)
-        let day = registry.definition(for: .day)
+        let glacier = registry.definition(for: .glacierDark)
+        let bronze = registry.definition(for: .bronzeDark)
+        let sage = registry.definition(for: .sageDark)
 
-        XCTAssertEqual(glass.panel.tint.opacity, 0.38, accuracy: 0.001)
-        XCTAssertEqual(glass.panel.effectOpacity, 0.86, accuracy: 0.001)
-        XCTAssertEqual(night.panel.tint.opacity, 0.96, accuracy: 0.001)
-        XCTAssertEqual(graphite.panel.tint.opacity, 0.94, accuracy: 0.001)
-        XCTAssertEqual(day.panel.tint.opacity, 0.96, accuracy: 0.001)
-        XCTAssertNotEqual(glass.accent, night.accent)
-        XCTAssertNotEqual(night.accent, graphite.accent)
-        XCTAssertNotEqual(night.accent, day.accent)
+        XCTAssertNotEqual(glacier.accent, bronze.accent)
+        XCTAssertNotEqual(bronze.accent, sage.accent)
+        XCTAssertNotEqual(glacier.accent, sage.accent)
+        for theme in TouchTheme.allCases {
+            let pair = registry.definition(for: theme.toggledAppearance)
+            XCTAssertNotEqual(registry.definition(for: theme).text.primary, pair.text.primary)
+            XCTAssertEqual(registry.definition(for: theme).panel.cornerRadius, 22)
+            XCTAssertEqual(registry.definition(for: theme).card.cornerRadius, 14)
+        }
     }
 
-    func testDefaultGlassFeatureIconMatchesSelectedSearchModeColor() {
-        let glass = ThemeRegistry.shared.definition(for: .defaultGlass)
-
-        XCTAssertEqual(glass.icon.primary, glass.accent)
+    func testPrimaryFeatureIconMatchesAccent() {
+        for definition in ThemeRegistry.shared.allDefinitions {
+            XCTAssertEqual(definition.icon.primary, definition.accent)
+        }
     }
 
     func testLauncherCardsUseSemanticTextTokensInsteadOfHardCodedWhite() throws {
         let source = try sourceFile("TouchApp/Launcher/FeatureCardView.swift")
 
-        XCTAssertFalse(source.contains("Color.white"))
+        XCTAssertFalse(source.contains("foregroundStyle(Color.white"))
         XCTAssertTrue(source.contains("theme.text.primary.color"))
         XCTAssertTrue(source.contains("theme.shortcut.text.color"))
     }
@@ -98,6 +99,9 @@ final class ThemeRegistryTests: XCTestCase {
             XCTAssertTrue(source.contains("TrustedXPCClientValidator.accepts"), path)
             XCTAssertTrue(source.contains("SecCodeCopyGuestWithAttributes"), path)
             XCTAssertTrue(source.contains("SecCodeCheckValidity"), path)
+            XCTAssertTrue(source.contains("enclosingHostExecutableURL"), path)
+            XCTAssertTrue(source.contains("processExecutableURL"), path)
+            XCTAssertTrue(source.contains("identifierRequirement"), path)
         }
     }
 
@@ -137,8 +141,6 @@ final class ThemeRegistryTests: XCTestCase {
         XCTAssertTrue(permissionsSource.contains("accessibilityPermissionCard"))
         XCTAssertTrue(permissionsSource.contains("fullDiskAccessPermissionCard"))
         XCTAssertTrue(permissionsSource.contains("launchAtLoginPermissionCard"))
-        XCTAssertTrue(source.contains("权限页不得在出现或从系统设置返回时调用它"))
-        XCTAssertFalse(source.contains("UNUserNotificationCenter.current().getNotificationSettings"))
         XCTAssertTrue(source.contains("launchAtLoginEnabled = status == .enabled"))
         XCTAssertFalse(generalSource.contains("settings.launch-at-login"))
     }
@@ -202,4 +204,43 @@ final class ThemeRegistryTests: XCTestCase {
             encoding: .utf8
         )
     }
+}
+
+// MARK: Review fixes tests
+@MainActor
+final class NotificationPermissionStateTests: XCTestCase {
+    func testRefreshReadsAuthorizedAndDeniedSystemStates() async {
+        let authorized = NotificationPermissionState(statusProvider: { .authorized })
+        await authorized.refresh().value
+        XCTAssertEqual(authorized.authorizationStatus, .authorized)
+        let denied = NotificationPermissionState(statusProvider: { .denied })
+        await denied.refresh().value
+        XCTAssertEqual(denied.authorizationStatus, .denied)
+    }
+
+    func testOlderRefreshCannotOverwriteNewerPermissionState() async {
+        let source = ReviewNotificationStatusSource()
+        let state = NotificationPermissionState(statusProvider: { await source.read() })
+        let first = state.refresh()
+        for _ in 0..<1000 { if await source.count == 1 { break }; await Task.yield() }
+        let second = state.refresh()
+        for _ in 0..<1000 { if await source.count == 2 { break }; await Task.yield() }
+        let count = await source.requestCount()
+        XCTAssertEqual(count, 2)
+        await source.resume(index: 1, status: .denied)
+        await second.value
+        await source.resume(index: 0, status: .authorized)
+        await first.value
+        XCTAssertEqual(state.authorizationStatus, .denied)
+    }
+}
+
+private actor ReviewNotificationStatusSource {
+    private var pending: [CheckedContinuation<UNAuthorizationStatus, Never>] = []
+    var count: Int { pending.count }
+    func requestCount() -> Int { count }
+    func read() async -> UNAuthorizationStatus {
+        await withCheckedContinuation { pending.append($0) }
+    }
+    func resume(index: Int, status: UNAuthorizationStatus) { pending[index].resume(returning: status) }
 }

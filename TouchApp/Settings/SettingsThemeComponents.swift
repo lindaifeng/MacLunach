@@ -31,9 +31,9 @@ struct SettingsCard<Content: View>: View {
         content
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
-            .background(theme.card.fill.color, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .background(theme.card.fill.color, in: RoundedRectangle(cornerRadius: theme.card.cornerRadius, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                RoundedRectangle(cornerRadius: theme.card.cornerRadius, style: .continuous)
                     .stroke(theme.card.border.color, lineWidth: 1)
             }
             .shadow(
@@ -153,7 +153,7 @@ struct SettingsSwitch: View {
             .overlay {
                 if isOn {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 8, weight: .black))
+                        .font(.system(size: 10.5, weight: .black))
                         .foregroundStyle(.white)
                         .offset(x: -8)
                 }
@@ -180,10 +180,7 @@ struct SettingsSwitch: View {
     }
 
     private var activeColor: Color {
-        let luminance = 0.2126 * theme.accent.red
-            + 0.7152 * theme.accent.green
-            + 0.0722 * theme.accent.blue
-        return luminance > 0.82 ? theme.text.success.color : theme.accent.color
+        theme.interactiveAccent.color
     }
 }
 
@@ -222,7 +219,7 @@ struct ThemedSlider: View {
                     }
 
                 Capsule(style: .continuous)
-                    .fill(theme.accent.color)
+                    .fill(theme.interactiveAccent.color)
                     .frame(width: max(thumbDiameter / 2, progress * trackWidth), height: 8)
 
                 Circle()
@@ -230,7 +227,7 @@ struct ThemedSlider: View {
                     .frame(width: thumbDiameter, height: thumbDiameter)
                     .shadow(color: theme.card.shadow.color.color, radius: 3, y: 1)
                     .overlay {
-                        Circle().stroke(theme.accent.color.opacity(0.48), lineWidth: 1)
+                        Circle().stroke(theme.interactiveAccent.color.opacity(0.68), lineWidth: 1)
                     }
                     .offset(x: thumbOffset)
             }
@@ -291,6 +288,7 @@ struct ThemedSlider: View {
 }
 
 struct SettingsActionButton: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let title: String
     let symbol: String?
     let theme: ThemeDefinition
@@ -311,6 +309,10 @@ struct SettingsActionButton: View {
         self.action = action
     }
 
+    private var accentColor: Color {
+        theme.interactiveAccent.color
+    }
+
     var body: some View {
         Button(action: action) {
             Group {
@@ -321,19 +323,19 @@ struct SettingsActionButton: View {
                 }
             }
                 .font(.system(size: compact ? 11 : 12, weight: .semibold))
-                .foregroundStyle(theme.accent.color)
+                .foregroundStyle(accentColor)
                 .padding(.horizontal, compact ? 9 : 11)
                 .padding(.vertical, compact ? 5 : 7)
                 .background(
-                    theme.accent.color.opacity(0.12),
+                    accentColor.opacity(0.12),
                     in: RoundedRectangle(cornerRadius: compact ? 8 : 9, style: .continuous)
                 )
                 .overlay {
                     RoundedRectangle(cornerRadius: compact ? 8 : 9, style: .continuous)
-                        .stroke(theme.accent.color.opacity(0.28), lineWidth: 1)
+                        .stroke(accentColor.opacity(0.24), lineWidth: 1)
                 }
         }
-        .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: false))
+        .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: reduceMotion))
     }
 }
 

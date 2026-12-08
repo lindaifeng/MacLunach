@@ -3,6 +3,99 @@ import SwiftUI
 import TouchCore
 import TouchFeatureAPI
 
+@MainActor
+private final class KeyEventRecordingMonitor: ObservableObject {
+    private static weak var activeMonitor: KeyEventRecordingMonitor?
+
+    @Published private(set) var isRecording = false
+    nonisolated(unsafe) private var keyMonitor: Any?
+    nonisolated(unsafe) private var mouseMonitor: Any?
+    nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
+
+    deinit {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+        for token in observerTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    func toggle(handler: @escaping (NSEvent) -> Bool) {
+        if isRecording {
+            stop()
+        } else {
+            start(handler: handler)
+        }
+    }
+
+    func start(handler: @escaping (NSEvent) -> Bool) {
+        Self.activeMonitor?.stop()
+        stop()
+        Self.activeMonitor = self
+        isRecording = true
+        let targetWindow = NSApp.keyWindow
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak targetWindow] event in
+            guard let self, self.isRecording else { return event }
+            if let targetWindow, (!targetWindow.isVisible || !targetWindow.isKeyWindow || event.window !== targetWindow) {
+                Task { @MainActor [weak self] in self?.stop() }
+                return event
+            }
+            if event.keyCode == 53 {
+                Task { @MainActor [weak self] in self?.stop() }
+                return nil
+            }
+            let consumed = handler(event)
+            return consumed ? nil : event
+        }
+
+        let center = NotificationCenter.default
+        observerTokens.append(
+            center.addObserver(
+                forName: NSApplication.willResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.stop()
+                }
+            }
+        )
+        for name in [NSWindow.willCloseNotification, NSWindow.didResignKeyNotification] {
+            observerTokens.append(
+                center.addObserver(
+                    forName: name,
+                    object: targetWindow,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.stop()
+                    }
+                }
+            )
+        }
+    }
+
+    func stop() {
+        isRecording = false
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        if let mouseMonitor {
+            NSEvent.removeMonitor(mouseMonitor)
+            self.mouseMonitor = nil
+        }
+        for token in observerTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        observerTokens.removeAll()
+        if Self.activeMonitor === self {
+            Self.activeMonitor = nil
+        }
+    }
+}
+
 struct ShortcutRecorderView: View {
     var title = "快捷键"
     var detail: String?
@@ -15,8 +108,8 @@ struct ShortcutRecorderView: View {
     var onClear: (() -> Void)?
     let onCapture: (TouchFeatureAPI.KeyboardShortcut) -> Void
 
-    @State private var isRecording = false
-    @State private var eventMonitor: Any?
+    @StateObject private var recorder = KeyEventRecordingMonitor()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -25,8 +118,8 @@ struct ShortcutRecorderView: View {
                     Text(title)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(theme.text.primary.color)
-                    if isRecording || detail != nil {
-                        Text(isRecording ? recordingHint : detail ?? "")
+                    if recorder.isRecording || detail != nil {
+                        Text(recorder.isRecording ? recordingHint : detail ?? "")
                             .font(.system(size: 11))
                             .foregroundStyle(theme.text.secondary.color)
                     }
@@ -34,9 +127,12 @@ struct ShortcutRecorderView: View {
                 Spacer()
                 HStack(spacing: 6) {
                     if !shortcut.key.isEmpty, let onClear {
-                        Button(action: onClear) {
+                        Button(action: {
+                            recorder.stop()
+                            onClear()
+                        }) {
                             Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .bold))
+                                .font(.system(size: 10.5, weight: .bold))
                                 .foregroundStyle(theme.text.weak.color)
                                 .frame(width: 26, height: 26)
                                 .background(
@@ -51,64 +147,44 @@ struct ShortcutRecorderView: View {
                         .accessibilityLabel("清除\(title)")
                     }
 
-                    Button(isRecording ? "请按下组合键…" : shortcutButtonTitle) {
-                        isRecording.toggle()
-                        isRecording ? startMonitoring() : stopMonitoring()
+                    Button(recorder.isRecording ? "请按下组合键…" : shortcutButtonTitle) {
+                        recorder.toggle { event in
+                            guard let captured = TouchFeatureAPI.KeyboardShortcut(
+                                globalEvent: event,
+                                allowedModifierCounts: effectiveModifierCounts
+                            ), (try? HotKeyMapping.carbonValue(for: captured)) != nil else {
+                                return true
+                            }
+                            Task { @MainActor in
+                                onCapture(captured)
+                                recorder.stop()
+                            }
+                            return true
+                        }
                     }
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(isRecording ? theme.accent.color : theme.shortcut.text.color)
+                    .foregroundStyle(recorder.isRecording ? theme.interactiveAccent.color : theme.shortcut.text.color)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 6)
                     .background(
-                        isRecording ? theme.accent.color.opacity(0.14) : theme.shortcut.fill.color,
+                        recorder.isRecording ? theme.interactiveAccent.color.opacity(0.14) : theme.shortcut.fill.color,
                         in: RoundedRectangle(cornerRadius: theme.shortcut.cornerRadius, style: .continuous)
                     )
                     .overlay {
                         RoundedRectangle(cornerRadius: theme.shortcut.cornerRadius, style: .continuous)
-                            .stroke(isRecording ? theme.accent.color.opacity(0.7) : theme.shortcut.border.color, lineWidth: 1)
+                            .stroke(recorder.isRecording ? theme.interactiveAccent.color.opacity(0.7) : theme.shortcut.border.color, lineWidth: 1)
                     }
-                    .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: false))
+                    .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: reduceMotion))
                     .accessibilityIdentifier("settings.shortcut-recorder")
                 }
             }
             if let errorMessage {
                 Text(errorMessage)
                     .font(.system(size: 11))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(theme.text.failure.color)
             }
         }
-        .onDisappear { stopMonitoring() }
-    }
-
-    private func startMonitoring() {
-        stopMonitoring()
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event -> NSEvent? in
-            if event.keyCode == 53 {
-                Task { @MainActor in
-                    isRecording = false
-                    stopMonitoring()
-                }
-                return nil
-            }
-
-            guard let captured = TouchFeatureAPI.KeyboardShortcut(
-                globalEvent: event,
-                allowedModifierCounts: effectiveModifierCounts
-            ), (try? HotKeyMapping.carbonValue(for: captured)) != nil else { return nil }
-            Task { @MainActor in
-                onCapture(captured)
-                isRecording = false
-                stopMonitoring()
-            }
-            return nil
-        }
-    }
-
-    private func stopMonitoring() {
-        if let eventMonitor {
-            NSEvent.removeMonitor(eventMonitor)
-            self.eventMonitor = nil
-        }
+        .onDisappear { recorder.stop() }
     }
 
     private var recordingHint: String {
@@ -159,8 +235,8 @@ struct SingleKeyRecorderView: View {
     let theme: ThemeDefinition
     let onCapture: (TouchFeatureAPI.KeyboardShortcut) -> Void
 
-    @State private var isRecording = false
-    @State private var eventMonitor: Any?
+    @StateObject private var recorder = KeyEventRecordingMonitor()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -169,28 +245,40 @@ struct SingleKeyRecorderView: View {
                     Text(title)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(theme.text.primary.color)
-                    Text(isRecording ? "请按下一个字母、数字或符号键，Esc 取消。" : "启动器打开且搜索框为空时，按此键直接执行。")
+                    Text(recorder.isRecording ? "请按下一个字母、数字或符号键，Esc 取消。" : "启动器打开且搜索框为空时，按此键直接执行。")
                         .font(.system(size: 11))
                         .foregroundStyle(theme.text.secondary.color)
                 }
                 Spacer()
-                Button(isRecording ? "请按键…" : shortcut.key.uppercased()) {
-                    isRecording.toggle()
-                    isRecording ? startMonitoring() : stopMonitoring()
+                Button(recorder.isRecording ? "请按键…" : shortcut.key.uppercased()) {
+                    recorder.toggle { event in
+                        let blockedModifiers: NSEvent.ModifierFlags = [.command, .option, .control]
+                        guard event.modifierFlags.intersection(blockedModifiers).isEmpty,
+                              let characters = event.charactersIgnoringModifiers,
+                              let character = characters.first,
+                              Self.isValidSingleKeyCharacter(character) else {
+                            return true
+                        }
+                        Task { @MainActor in
+                            onCapture(.init(modifiers: [], key: String(character).lowercased()))
+                            recorder.stop()
+                        }
+                        return true
+                    }
                 }
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .foregroundStyle(isRecording ? theme.accent.color : theme.shortcut.text.color)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(recorder.isRecording ? theme.interactiveAccent.color : theme.shortcut.text.color)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6)
                 .background(
-                    isRecording ? theme.accent.color.opacity(0.14) : theme.shortcut.fill.color,
+                    recorder.isRecording ? theme.interactiveAccent.color.opacity(0.14) : theme.shortcut.fill.color,
                     in: RoundedRectangle(cornerRadius: theme.shortcut.cornerRadius, style: .continuous)
                 )
                 .overlay {
                     RoundedRectangle(cornerRadius: theme.shortcut.cornerRadius, style: .continuous)
-                        .stroke(isRecording ? theme.accent.color.opacity(0.7) : theme.shortcut.border.color, lineWidth: 1)
+                        .stroke(recorder.isRecording ? theme.interactiveAccent.color.opacity(0.7) : theme.shortcut.border.color, lineWidth: 1)
                 }
-                .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: false))
+                .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: reduceMotion))
                 .accessibilityIdentifier("settings.single-key-recorder")
             }
             if let errorMessage {
@@ -199,38 +287,16 @@ struct SingleKeyRecorderView: View {
                     .foregroundStyle(theme.text.failure.color)
             }
         }
-        .onDisappear { stopMonitoring() }
+        .onDisappear { recorder.stop() }
     }
 
-    private func startMonitoring() {
-        stopMonitoring()
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if event.keyCode == 53 {
-                Task { @MainActor in
-                    isRecording = false
-                    stopMonitoring()
-                }
-                return nil
-            }
-            let blockedModifiers: NSEvent.ModifierFlags = [.command, .option, .control]
-            guard event.modifierFlags.intersection(blockedModifiers).isEmpty,
-                  let characters = event.charactersIgnoringModifiers,
-                  let character = characters.first,
-                  !character.isWhitespace else { return nil }
-            Task { @MainActor in
-                onCapture(.init(modifiers: [], key: String(character)))
-                isRecording = false
-                stopMonitoring()
-            }
-            return nil
+    private static func isValidSingleKeyCharacter(_ character: Character) -> Bool {
+        guard character.unicodeScalars.count == 1,
+              let scalar = character.unicodeScalars.first else {
+            return false
         }
-    }
-
-    private func stopMonitoring() {
-        if let eventMonitor {
-            NSEvent.removeMonitor(eventMonitor)
-            self.eventMonitor = nil
-        }
+        // 仅允许可见 ASCII 字母、数字与常见标点，排除空格、退格(0x7F)、控制字符及 F1/方向键等私用区键值。
+        return scalar.value >= 0x21 && scalar.value <= 0x7E
     }
 }
 

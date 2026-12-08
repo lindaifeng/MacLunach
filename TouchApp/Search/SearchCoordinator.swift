@@ -96,6 +96,7 @@ final class SearchCoordinator: ObservableObject {
             return
         }
 
+        // 查询和模式一变，旧结果立即失效，防止防抖/异步搜索期间按回车执行旧项目。
         state = SearchPresentationState(phase: .searching, results: [], selectedIndex: nil)
         let environment = environment
         let actionSearch = actionSearch
@@ -157,21 +158,21 @@ final class SearchCoordinator: ObservableObject {
 
     func advanceMode() {
         switch mode {
-        case .actions:
-            mode = .applications
         case .applications:
+            mode = .actions
+        case .actions:
             mode = .files
         case .files:
-            mode = .actions
+            mode = .applications
         }
     }
 
     func prepareForPresentation() {
         searchTask?.cancel()
         queryByMode = [:]
-        mode = .actions
+        mode = .applications
         query = ""
-        isSearchFieldFocused = false
+        isSearchFieldFocused = true
         state = .idle
         isKeyboardSelectionActive = false
     }
@@ -192,7 +193,7 @@ final class SearchCoordinator: ObservableObject {
     }
 
     func activateSelected(commandModifier: Bool = false) {
-        guard let result = selectedResult else { return }
+        guard state.phase == .results, let result = selectedResult else { return }
         let environment = environment
         if result.kind == .action {
             actionActivation(result)
@@ -214,11 +215,22 @@ final class SearchCoordinator: ObservableObject {
                 }
                 self?.requestDismissal()
             } catch {
-                if result.kind == .file {
+                if result.kind == .file, Self.isDefinitelyMissing(URL(fileURLWithPath: result.path)) {
                     try? await environment.fileIndexStore?.delete(path: result.path)
                 }
                 self?.state.phase = .failed("无法打开“\(result.title)”，项目可能已移动或不可访问。")
             }
+        }
+    }
+
+    private static func isDefinitelyMissing(_ url: URL) -> Bool {
+        do {
+            _ = try url.resourceValues(forKeys: [.isRegularFileKey])
+            return false
+        } catch {
+            let error = error as NSError
+            return error.domain == NSCocoaErrorDomain &&
+                (error.code == NSFileReadNoSuchFileError || error.code == NSFileNoSuchFileError)
         }
     }
 
@@ -241,7 +253,7 @@ final class SearchCoordinator: ObservableObject {
         mode == .files && isKeyboardSelectionActive && selectedResult != nil
     }
 
-    private var selectedResult: SearchResult? {
+    var selectedResult: SearchResult? {
         guard let index = state.selectedIndex, state.results.indices.contains(index) else { return nil }
         return state.results[index]
     }

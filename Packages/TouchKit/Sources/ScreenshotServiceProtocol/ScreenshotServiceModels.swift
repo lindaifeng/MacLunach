@@ -1,7 +1,7 @@
 import Foundation
 
 public enum ScreenshotServiceProtocolVersion {
-    public static let current = 4
+    public static let current = 7
 }
 
 public struct ScreenshotServiceAction: Codable, Equatable, Sendable {
@@ -17,10 +17,18 @@ public struct ScreenshotServiceAction: Codable, Equatable, Sendable {
 
     public static let ping = ScreenshotServiceAction(name: "ping", isIdempotent: true)
     public static let health = ScreenshotServiceAction(name: "health", isIdempotent: true)
+    public static let recentArtifacts = ScreenshotServiceAction(name: "recentArtifacts", isIdempotent: true)
+    /// 冻结桌面仅向受控临时目录写入 UUID 命名的预览帧，不写历史与剪贴板；
+    /// 标记为幂等以便后台闲置被系统回收的 XPC 服务在首次快捷键唤醒中断时自动重连重试。
+    public static let freezeContent = ScreenshotServiceAction(name: "freezeContent", isIdempotent: true)
     public static let availableContent = ScreenshotServiceAction(
         name: "availableContent",
         isIdempotent: true
     )
+
+    public static func beginContinuous(_ data: Data) -> Self { .init(name: "beginContinuous", isIdempotent: false, payload: data) }
+    public static func nextContinuous(_ data: Data) -> Self { .init(name: "nextContinuous", isIdempotent: false, payload: data) }
+    public static func endContinuous(_ data: Data) -> Self { .init(name: "endContinuous", isIdempotent: true, payload: data) }
 
     public static func custom(name: String, isIdempotent: Bool) -> Self {
         .init(name: name, isIdempotent: isIdempotent)

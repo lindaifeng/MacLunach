@@ -1,9 +1,57 @@
 import AppKit
+import SwiftUI
 import ScreenshotFeature
 
 @MainActor
 final class FloatingThumbnailView: NSView, NSDraggingSource {
     var onRequestClose: (() -> Void)?
+    var onSuspensionChanged: ((Bool) -> Void)?
+    private var isHovering = false
+    private var menuIsOpen = false
+    private var isBusy = false
+    private var feedbackView: NSView?
+    private var retryAction: (() -> Void)?
+    var hasFeedback: Bool { feedbackView != nil }
+    var isSuspended: Bool { isHovering || menuIsOpen || isBusy || hasFeedback || interaction.isDragging }
+    private var trackingAreaReference: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        if let trackingAreaReference { removeTrackingArea(trackingAreaReference) }
+        let area = NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseEnteredAndExited, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        trackingAreaReference = area
+        super.updateTrackingAreas()
+    }
+    override func mouseEntered(with event: NSEvent) { isHovering = true; suspensionChanged() }
+    override func mouseExited(with event: NSEvent) { isHovering = false; suspensionChanged() }
+    private func suspensionChanged() { onSuspensionChanged?(isSuspended) }
+
+    override func layout() {
+        super.layout()
+        feedbackView?.frame = bounds
+    }
+
+    private func showFailure(_ error: Error, retry: @escaping () -> Void) {
+        retryAction = retry
+        feedbackView?.removeFromSuperview()
+        let theme = ThemeRegistry.shared.definition(for: ThemeStore().theme)
+        let view = NSHostingView(rootView: FloatingThumbnailFailureView(message: ScreenshotRecognitionErrorMessage.text(for: error), theme: theme,
+            retry: { [weak self] in self?.retryAction?() }, close: { [weak self] in self?.onRequestClose?() }))
+        view.frame = bounds
+        addSubview(view)
+        feedbackView = view
+        suspensionChanged()
+    }
+
+    private func beginAction() {
+        isBusy = true
+        feedbackView?.removeFromSuperview()
+        feedbackView = nil
+        retryAction = nil
+        suspensionChanged()
+    }
+
+    private func finishAction() { isBusy = false; suspensionChanged() }
 
     private let artifact: ScreenshotArtifact
     private let imageView = NSImageView()
@@ -25,11 +73,11 @@ final class FloatingThumbnailView: NSView, NSDraggingSource {
         self.actions = actions
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 12
+        layer?.cornerRadius = 14
         layer?.masksToBounds = true
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.28).cgColor
-        layer?.borderWidth = 1
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.82).cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        layer?.borderWidth = 0.5
+        layer?.backgroundColor = ScreenshotChromePalette.hudSurface.withAlphaComponent(0.92).cgColor
 
         imageView.image = image
         imageView.imageScaling = .scaleProportionallyUpOrDown
@@ -73,6 +121,7 @@ final class FloatingThumbnailView: NSView, NSDraggingSource {
         interaction.cancelPendingSingleClick()
         mouseDownPoint = convert(event.locationInWindow, from: nil)
         interaction.pointerDown()
+        suspensionChanged()
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -80,6 +129,7 @@ final class FloatingThumbnailView: NSView, NSDraggingSource {
         let distance = hypot(point.x - mouseDownPoint.x, point.y - mouseDownPoint.y)
         guard interaction.pointerMoved(distance: distance) == .beginDrag else { return }
         singleClickTask?.cancel()
+        suspensionChanged()
         beginFilePromiseDrag(with: event)
     }
 
@@ -95,22 +145,40 @@ final class FloatingThumbnailView: NSView, NSDraggingSource {
         }
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            singleClickTask?.cancel()
+            singleClickTask = nil
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     override func rightMouseDown(with event: NSEvent) {
+        singleClickTask?.cancel()
+        singleClickTask = nil
+        menuIsOpen = true
+        suspensionChanged()
         NSMenu.popUpContextMenu(contextMenu(), with: event, for: self)
+        menuIsOpen = false
+        suspensionChanged()
     }
 
     override func keyDown(with event: NSEvent) {
         if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
            event.charactersIgnoringModifiers?.lowercased() == "c" {
+            singleClickTask?.cancel()
             perform(actions.copy)
             return
         }
         switch event.keyCode {
         case 36, 49:
+            singleClickTask?.cancel()
             perform(actions.annotate)
         case 51, 117:
+            singleClickTask?.cancel()
             performAsync(actions.delete, closesAfterSuccess: true)
         case 53:
+            singleClickTask?.cancel()
             onRequestClose?()
         default:
             super.keyDown(with: event)
@@ -160,13 +228,17 @@ final class FloatingThumbnailView: NSView, NSDraggingSource {
         }
     }
 
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        _ = interaction.pointerUp(clickCount: 0)
+        suspensionChanged()
+    }
+
     private func contextMenu() -> NSMenu {
         let menu = NSMenu()
-        addItem(title: "保存", action: #selector(save), enabled: actions.save != nil, to: menu)
-        addItem(title: "另存为…", action: #selector(saveAs), enabled: actions.export != nil, to: menu)
+        addItem(title: "保存…", action: #selector(save), enabled: actions.save != nil, to: menu)
         menu.addItem(.separator())
         addItem(title: "文字识别", action: #selector(recognize), enabled: actions.recognize != nil, to: menu)
-        addItem(title: "钉住截图", action: #selector(pin), enabled: actions.pin != nil, to: menu)
+        if actions.pin != nil { addItem(title: "钉住截图", action: #selector(pin), enabled: true, to: menu) }
         addItem(title: "复制", action: #selector(copyImage), enabled: actions.copy != nil, to: menu)
         menu.addItem(.separator())
         addItem(title: "删除", action: #selector(deleteArtifact), enabled: actions.delete != nil, to: menu)
@@ -181,14 +253,6 @@ final class FloatingThumbnailView: NSView, NSDraggingSource {
     }
 
     @objc private func save() { performAsync(actions.save) }
-    @objc private func saveAs() {
-        guard let export = actions.export else { return }
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = sourceURL.lastPathComponent
-        panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let destination = panel.url else { return }
-        performExport(export, destination: destination)
-    }
     @objc private func recognize() { actions.recognize?(artifact) }
     @objc private func pin() { perform(actions.pin) }
     @objc private func copyImage() { perform(actions.copy) }
@@ -198,13 +262,14 @@ final class FloatingThumbnailView: NSView, NSDraggingSource {
         _ action: ((ScreenshotArtifact) throws -> Void)?,
         closesAfterSuccess: Bool = false
     ) {
-        guard let action else { return }
+        guard let action, !isBusy else { return }
+        beginAction()
+        defer { finishAction() }
         do {
             try action(artifact)
             if closesAfterSuccess { onRequestClose?() }
         } catch {
-            NSSound.beep()
-            NSLog("Floating thumbnail action failed: %@", error.localizedDescription)
+            showFailure(error) { [weak self] in self?.perform(action, closesAfterSuccess: closesAfterSuccess) }
         }
     }
 
@@ -212,34 +277,20 @@ final class FloatingThumbnailView: NSView, NSDraggingSource {
         _ action: FloatingThumbnailActions.AsyncAction?,
         closesAfterSuccess: Bool = false
     ) {
-        guard let action else { return }
+        guard let action, !isBusy else { return }
+        beginAction()
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { finishAction() }
             do {
                 try await action(artifact)
                 if closesAfterSuccess { onRequestClose?() }
             } catch {
-                NSSound.beep()
-                NSLog("Floating thumbnail action failed: %@", error.localizedDescription)
+                showFailure(error) { [weak self] in self?.performAsync(action, closesAfterSuccess: closesAfterSuccess) }
             }
         }
     }
 
-    private func performExport(
-        _ export: @escaping FloatingThumbnailActions.ExportAction,
-        destination: URL
-    ) {
-        Task { [artifact] in
-            do {
-                _ = try await export(artifact, destination)
-            } catch {
-                await MainActor.run {
-                    NSSound.beep()
-                    NSLog("Floating thumbnail export failed: %@", error.localizedDescription)
-                }
-            }
-        }
-    }
 }
 
 private final class ScreenshotFilePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unchecked Sendable {
@@ -281,7 +332,8 @@ private final class ScreenshotFilePromiseDelegate: NSObject, NSFilePromiseProvid
         let destination = url.appendingPathComponent(fileName)
         let export = export
         let completion = CompletionBox(completionHandler)
-        Task {
+        Task { [self] in
+            _ = self
             do {
                 _ = try await export(artifact, destination)
                 completion.completion(nil)
@@ -293,5 +345,26 @@ private final class ScreenshotFilePromiseDelegate: NSObject, NSFilePromiseProvid
 
     func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
         queue
+    }
+}
+
+private struct FloatingThumbnailFailureView: View {
+    let message: String
+    let theme: ThemeDefinition
+    let retry: () -> Void
+    let close: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("操作未完成").font(.system(size: 13, weight: .semibold)).foregroundStyle(theme.text.primary.color)
+            Text(message).font(.system(size: 11)).foregroundStyle(theme.text.secondary.color).lineLimit(3)
+            HStack {
+                Button("重试", action: retry).foregroundStyle(theme.interactiveAccent.color)
+                Spacer()
+                Button("关闭", action: close).foregroundStyle(theme.text.secondary.color)
+            }.buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+        }
+        .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.panel.fallback.color)
+        .accessibilityIdentifier("screenshot.thumbnail.failure")
     }
 }

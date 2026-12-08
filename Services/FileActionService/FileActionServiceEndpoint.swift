@@ -144,10 +144,20 @@ private final class FileActionServiceExecutor: @unchecked Sendable {
         for bundleIdentifier in bundleIdentifiers {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            process.arguments = ["-b", bundleIdentifier, directory.path]
+            process.arguments = Self.openTerminalArguments(
+                bundleIdentifier: bundleIdentifier,
+                directoryPath: directory.path
+            )
             do {
                 try process.run()
-                process.waitUntilExit()
+                let deadline = Date().addingTimeInterval(5.0)
+                while process.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
+                if process.isRunning {
+                    process.terminate()
+                    continue
+                }
                 if process.terminationStatus == 0 {
                     return .success(.init(openedApplicationBundleIdentifier: bundleIdentifier))
                 }
@@ -159,8 +169,24 @@ private final class FileActionServiceExecutor: @unchecked Sendable {
         return .failure(.internalFailure("没有找到可用的终端应用"))
     }
 
+    private static func openTerminalArguments(
+        bundleIdentifier: String,
+        directoryPath: String
+    ) -> [String] {
+        switch bundleIdentifier {
+        case "org.alacritty":
+            return ["-na", "Alacritty", "--args", "--working-directory", directoryPath]
+        case "com.github.wez.wezterm":
+            return ["-na", "WezTerm", "--args", "start", "--cwd", directoryPath]
+        case "net.kovidgoyal.kitty":
+            return ["-na", "kitty", "--args", "--directory", directoryPath]
+        default:
+            return ["-b", bundleIdentifier, "--", directoryPath]
+        }
+    }
+
     private func validatedDirectory(from url: URL?) -> URL? {
-        guard let url else { return nil }
+        guard let url, url.isFileURL else { return nil }
         var isDirectory = ObjCBool(false)
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {
@@ -176,8 +202,13 @@ private final class FileActionServiceExecutor: @unchecked Sendable {
     }
 }
 
-final class FileActionServiceEndpoint: NSObject, FileActionServiceXPCProtocol {
+final class FileActionServiceEndpoint: NSObject, FileActionServiceXPCProtocol, @unchecked Sendable {
     private let processor: FileActionServiceRequestProcessor
+    private let workerQueue = DispatchQueue(
+        label: "me.touch.file-action.worker",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     override init() {
         let executor = FileActionServiceExecutor(
@@ -211,6 +242,9 @@ final class FileActionServiceEndpoint: NSObject, FileActionServiceXPCProtocol {
     }
 
     func perform(requestData: Data, reply: @escaping (Data) -> Void) {
-        reply(processor.process(requestData))
+        let processor = processor
+        workerQueue.async {
+            reply(processor.process(requestData))
+        }
     }
 }

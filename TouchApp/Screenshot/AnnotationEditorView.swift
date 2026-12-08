@@ -49,6 +49,73 @@ struct AnnotationEditorView: View {
                 horizontalDivider(appearance)
                 statusBar(appearance: appearance)
             }
+
+            if state.isShowingCloseConfirmation {
+                ZStack {
+                    Color.black.opacity(0.4)
+                        .ignoresSafeArea()
+                    VStack(spacing: 16) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "questionmark.circle.fill")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(theme.interactiveAccent.color)
+                            Text("要保存对此截图项目的修改吗？")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(theme.text.primary.color)
+                        }
+                        Text("选择“不保存”会丢弃当前标注图层，但不会删除原始截图。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.text.secondary.color)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 8)
+                        HStack(spacing: 12) {
+                            Button("取消") {
+                                state.isShowingCloseConfirmation = false
+                            }
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.text.secondary.color)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .buttonStyle(.plain)
+
+                            Button("不保存") {
+                                state.isShowingCloseConfirmation = false
+                                state.onDiscardClose?()
+                            }
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.text.failure.color)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .buttonStyle(.plain)
+
+                            Button("保存") {
+                                state.isShowingCloseConfirmation = false
+                                state.onSaveClose?()
+                            }
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 7)
+                            .background(theme.interactiveAccent.color, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(20)
+                    .frame(width: 360)
+                    .background {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(theme.panel.fallback.color)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(theme.panel.edgeBorder.color, lineWidth: 1)
+                            }
+                    }
+                    .shadow(color: Color.black.opacity(0.25), radius: 24, x: 0, y: 10)
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            }
         }
         .frame(minWidth: 820, minHeight: 560)
         .animation(
@@ -193,6 +260,11 @@ struct AnnotationEditorView: View {
         HStack {
             Text("\(Int(state.document.canvasSize.width)) × \(Int(state.document.canvasSize.height)) pt")
             Spacer()
+            if let error = state.editorErrorMessage {
+                Text(error)
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+            }
             switch state.saveStatus {
             case .idle:
                 Text(state.isDirty ? "有未保存修改" : "已保存")

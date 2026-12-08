@@ -86,6 +86,31 @@ struct ScrollingCaptureTests {
         #expect(stitcher.pixelHeight == 40)
     }
 
+    @Test("滚动步长接近视口高度时仍能拼接")
+    func largeStepWithinViewportStillAligns() throws {
+        // 视口高 40 px、一次滚 30 px（只剩 10 px 重叠）：重叠真实存在，必须能拼上。
+        let first = makeViewport(offset: 0)
+        let second = makeViewport(offset: 30)
+        var stitcher = try ScrollingImageStitcher(firstFrame: first)
+
+        let result = try stitcher.append(second)
+
+        #expect(result == .extended(newRows: 30, totalHeight: first.height + 30))
+    }
+
+    @Test("首帧反向滚动也能确定方向并拼接")
+    func initialUpwardScrollEstablishesDirection() throws {
+        // 第一次追加时方向未定，向上滚动（offset 变小）同样应确定方向并追加新增行。
+        let first = makeViewport(offset: 20)
+        let second = makeViewport(offset: 10)
+        var stitcher = try ScrollingImageStitcher(firstFrame: first)
+
+        let result = try stitcher.append(second)
+
+        #expect(result == .extended(newRows: 10, totalHeight: first.height + 10))
+        #expect(stitcher.direction == .backward)
+    }
+
     @Test("达到安全长度后不再保留更多像素")
     func stopsBeforeMemoryLimit() throws {
         let first = makeViewport(offset: 0)
@@ -120,6 +145,25 @@ struct GIFRecordingTests {
         let source = CGImageSourceCreateWithURL(url as CFURL, nil)
         #expect(source != nil)
         #expect(source.map(CGImageSourceGetCount) == 2)
+    }
+
+    @Test("GIF 文件延迟保留真实帧间隔")
+    func preservesElapsedTimeInEncodedFrames() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("touch-gif-timing-\(UUID()).gif")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let encoder = try GIFRecordingEncoder(outputURL: url)
+        let frame = makeNoiseImage(width: 8, height: 8, seed: 11)
+        for time in [0.0, 0.2, 0.4] { _ = try await encoder.append(frame, at: time) }
+        let result = try await encoder.finish()
+        let source = try #require(CGImageSourceCreateWithURL(url as CFURL, nil))
+        var duration = 0.0
+        for index in 0..<CGImageSourceGetCount(source) {
+            let properties = try #require(CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any])
+            let gif = try #require(properties[kCGImagePropertyGIFDictionary as String] as? [String: Any])
+            duration += try #require(gif[kCGImagePropertyGIFUnclampedDelayTime as String] as? Double)
+        }
+        #expect(abs(duration - (0.4 + 1.0 / 15.0)) < 0.011)
+        #expect(abs(result.duration - duration) < 0.001)
     }
 
     @Test("30 秒时停止接受新帧")

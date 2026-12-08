@@ -27,7 +27,8 @@ final class ParserToolsPanelController: NSObject, NSWindowDelegate, FeaturePanel
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.level = .floating
+        panel.isFloatingPanel = false
+        panel.level = .normal
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
         panel.minSize = NSSize(width: 900, height: 560)
@@ -39,20 +40,24 @@ final class ParserToolsPanelController: NSObject, NSWindowDelegate, FeaturePanel
     }
 
     var sessionWindow: NSWindow { panel }
+    var remainsVisibleWhenApplicationIsInactive: Bool { true }
 
     func show() {
         cancelFeaturePanelDismissal(panel)
-        panel.center()
-        NSApp.activate()
-        panel.makeKeyAndOrderFront(nil)
+        if let screen = TouchScreenPlacement.mouseScreen ?? panel.screen {
+            panel.minSize = TouchScreenPlacement.fittingSize(NSSize(width: 900, height: 560), in: screen.visibleFrame)
+            TouchScreenPlacement.center(panel, on: screen)
+        }
+        presentFeaturePanelWindow(panel)
     }
 
     func windowWillClose(_ notification: Notification) {
+        model.cancelPendingWork()
         onClose()
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        dismissFeaturePanelAfterResigningKey(panel)
+        dismissFeaturePanelAfterResigningKey(panel, keepsVisible: remainsVisibleWhenApplicationIsInactive)
     }
 }
 
@@ -80,17 +85,25 @@ private final class ParserToolsModel: ObservableObject {
     }
     @Published var secret = "" { didSet { resetResult() } }
     private var transformTask: Task<Void, Never>?
-
-    var requiresExplicitRun: Bool { selectedTool == .base64 || selectedTool == .jwt }
-
-    var canRun: Bool {
-        guard !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        if selectedTool == .jwt, selectedOperation == .signHS256 { return !secret.isEmpty }
-        return true
+    private var workerTask: Task<Void, Never>?
+    private var pendingTransform: TransformRequest?
+    private var revision = 0
+    private var inputByteCount = 0
+    @Published private(set) var inputStatistics = "0 字符 · 1 行"
+    private struct TransformRequest: Sendable {
+        let source: String
+        let tool: ParserTool
+        let operation: ParserOperation
+        let secret: String
+        let revision: Int
     }
 
-    var inputStatistics: String {
-        "\(input.count) 字符 · \(max(1, input.components(separatedBy: .newlines).count)) 行"
+    var requiresExplicitRun: Bool { selectedTool == .base64 || selectedTool == .jwt || inputByteCount > 64 * 1024 }
+
+    var canRun: Bool {
+        guard inputByteCount <= 5 * 1024 * 1024, !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if selectedTool == .jwt, selectedOperation == .signHS256 { return !secret.isEmpty }
+        return true
     }
 
     var outputStatistics: String {
@@ -118,6 +131,14 @@ private final class ParserToolsModel: ObservableObject {
     func runTransform() { scheduleTransform(delay: nil) }
 
     private func inputDidChange() {
+        inputByteCount = input.utf8.count
+        let lines = input.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
+        inputStatistics = "\(input.count) 字符 · \(lines) 行"
+        if inputByteCount > 5 * 1024 * 1024 {
+            resetResult()
+            errorMessage = "输入超过 5 MiB，请缩小内容后重试。原输入已保留。"
+            return
+        }
         if requiresExplicitRun {
             resetResult()
         } else {
@@ -132,47 +153,49 @@ private final class ParserToolsModel: ObservableObject {
 
     private func resetResult() {
         transformTask?.cancel()
+        pendingTransform = nil
+        revision += 1
         output = ""
         errorMessage = nil
     }
 
-    private func scheduleTransform(delay: Duration?) {
-        transformTask?.cancel()
-        guard !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            resetResult()
-            return
-        }
+    func cancelPendingWork() { resetResult() }
 
-        let source = input
-        let tool = selectedTool
-        let operation = selectedOperation
-        let signingSecret = secret
+    private func scheduleTransform(delay: Duration?) {
+        resetResult()
+        guard canRun else { return }
+        let request = TransformRequest(source: input, tool: selectedTool, operation: selectedOperation, secret: secret, revision: revision)
         transformTask = Task { [weak self] in
             if let delay {
-                do {
-                    try await Task.sleep(for: delay)
-                } catch {
-                    return
-                }
+                do { try await Task.sleep(for: delay) } catch { return }
             }
             guard !Task.isCancelled else { return }
-            do {
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try ParserTransformer.transform(
-                        source,
-                        tool: tool,
-                        operation: operation,
-                        secret: signingSecret
-                    )
-                }.value
-                guard !Task.isCancelled else { return }
-                self?.output = result
-                self?.errorMessage = nil
-            } catch {
-                guard !Task.isCancelled else { return }
-                self?.output = ""
-                self?.errorMessage = error.localizedDescription
+            self?.enqueue(request)
+        }
+    }
+
+    private func enqueue(_ request: TransformRequest) {
+        pendingTransform = request
+        guard workerTask == nil else { return }
+        workerTask = Task { [weak self] in
+            while let request = self?.pendingTransform {
+                self?.pendingTransform = nil
+                do {
+                    let result = try await Task.detached(priority: .userInitiated) {
+                        try ParserTransformer.transform(request.source, tool: request.tool, operation: request.operation, secret: request.secret)
+                    }.value
+                    if self?.revision == request.revision {
+                        self?.output = result
+                        self?.errorMessage = nil
+                    }
+                } catch {
+                    if self?.revision == request.revision {
+                        self?.output = ""
+                        self?.errorMessage = error.localizedDescription
+                    }
+                }
             }
+            self?.workerTask = nil
         }
     }
 }
@@ -182,7 +205,6 @@ private struct ParserToolsPanelView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: ParserToolsModel
-    @State private var showsToolMenu = false
     @State private var splitRatio: CGFloat = 0.5
     @State private var splitStartRatio: CGFloat?
 
@@ -196,40 +218,44 @@ private struct ParserToolsPanelView: View {
                 themeColorOpacity: themeStore.themeColorOpacity
             )
 
-            VStack(spacing: 0) {
-                header
-                Rectangle()
-                    .fill(theme.card.border.color.opacity(0.42))
-                    .frame(height: 1)
-                workspace
-            }
-
-            if showsToolMenu {
-                toolMenu
-                    .padding(.top, 74)
-                    .padding(.leading, 20)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                    .zIndex(10)
+            GeometryReader { geometry in
+                VStack(spacing: 0) {
+                    header
+                    Rectangle()
+                        .fill(theme.card.border.color.opacity(0.42))
+                        .frame(height: 1)
+                    HStack(spacing: 0) {
+                        toolSidebar
+                            .frame(width: geometry.size.width < 1040 ? 164 : 196)
+                        Rectangle()
+                            .fill(theme.card.border.color.opacity(0.42))
+                            .frame(width: 1)
+                        workspace
+                    }
+                }
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous))
+        .preferredColorScheme(theme.preferredColorScheme)
         .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(theme.panel.edgeBorder.color, lineWidth: 1)
+            RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous)
+                .stroke(theme.panel.edgeBorder.color, lineWidth: 0.5)
         }
         .ignoresSafeArea(.container, edges: .top)
-        .onExitCommand { showsToolMenu = false }
     }
 
     private var header: some View {
         VStack(spacing: 0) {
             // 为原生红黄绿窗口按钮保留独立标题带，工具栏从下一行开始。
             Color.clear
-                .frame(height: 26)
+                .frame(height: 28)
                 .allowsHitTesting(false)
 
             HStack(spacing: 14) {
-                toolSelector
+                Text(model.selectedTool.title)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(theme.text.primary.color)
+                    .accessibilityIdentifier("parser-tools.tool-selector")
 
                 if model.selectedTool.operations.count > 1 {
                     Rectangle()
@@ -240,46 +266,13 @@ private struct ParserToolsPanelView: View {
 
                 Spacer(minLength: 12)
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 22)
             .frame(height: 52)
         }
-        .frame(height: 78)
+        .frame(height: 80)
         .background(theme.card.fill.color.opacity(0.2))
         .animation(reduceMotion ? nil : .easeOut(duration: theme.motion.duration), value: model.selectedTool)
         .zIndex(4)
-    }
-
-    private var toolSelector: some View {
-        Button {
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                showsToolMenu.toggle()
-            }
-        } label: {
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(theme.icon.brandGradient.gradient)
-                    Image(systemName: model.selectedTool.symbolName)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Color.white)
-                }
-                .frame(width: 32, height: 32)
-                .shadow(color: theme.interactiveAccent.color.opacity(0.22), radius: 7, y: 3)
-
-                Text(model.selectedTool.title)
-                    .font(.system(size: 14, weight: .bold, design: .rounded))
-                    .foregroundStyle(theme.text.primary.color)
-
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(theme.interactiveAccent.color)
-                    .rotationEffect(.degrees(showsToolMenu ? 180 : 0))
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("parser-tools.tool-selector")
-        .accessibilityLabel("当前工具：\(model.selectedTool.title)，点击切换")
     }
 
     private var operationSelector: some View {
@@ -317,61 +310,59 @@ private struct ParserToolsPanelView: View {
         .background(theme.panel.fallback.color.opacity(0.3), in: Capsule())
     }
 
-    private var toolMenu: some View {
-        VStack(spacing: 5) {
+    /// 常驻左侧工具栏：直接点选，不再用下拉菜单。
+    private var toolSidebar: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+        VStack(spacing: 4) {
             ForEach(ParserTool.allCases) { tool in
+                let isSelected = tool == model.selectedTool
                 Button {
                     model.selectedTool = tool
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
-                        showsToolMenu = false
-                    }
                 } label: {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         Image(systemName: tool.symbolName)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(theme.interactiveAccent.color)
-                            .frame(width: 24)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(isSelected ? theme.accent.color : theme.icon.neutral.color)
+                            .frame(width: 22)
                         Text(tool.title)
-                            .font(.system(size: 12.5, weight: tool == model.selectedTool ? .semibold : .medium))
-                            .foregroundStyle(tool == model.selectedTool ? theme.interactiveAccent.color : theme.text.primary.color)
-                        Spacer()
-                        if tool == model.selectedTool {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(theme.interactiveAccent.color)
-                        }
+                            .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? theme.text.primary.color : theme.text.secondary.color)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 12)
-                    .frame(width: 268, height: 43)
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .frame(maxWidth: .infinity)
                     .background(
-                        tool == model.selectedTool
-                            ? theme.interactiveAccent.color.opacity(0.12)
-                            : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        isSelected ? theme.card.selectedFill.color : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                     )
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("parser-tools.tool.\(tool.rawValue)")
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
+            Spacer(minLength: 0)
         }
-        .padding(8)
-        .background {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(theme.panel.fallback.color.opacity(reduceTransparency ? 1 : 0.96))
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(10)
         }
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(theme.panel.edgeBorder.color, lineWidth: 1)
-        }
-        .shadow(color: theme.panel.shadow.color.color.opacity(0.82), radius: 24, y: 12)
+        .frame(maxHeight: .infinity)
+        .background(theme.card.fill.color.opacity(0.5))
     }
 
     private var workspace: some View {
         Group {
             if model.requiresExplicitRun {
-                explicitWorkspace
+                GeometryReader { geometry in
+                    if geometry.size.height < 360 {
+                        ScrollView(.vertical, showsIndicators: false) {
+                            explicitWorkspace
+                        }
+                    } else {
+                        explicitWorkspace
+                    }
+                }
             } else {
                 automaticWorkspace
             }
@@ -397,9 +388,6 @@ private struct ParserToolsPanelView: View {
 
     private var explicitWorkspace: some View {
         VStack(spacing: 14) {
-            editorPane
-                .frame(minHeight: 190)
-
             HStack(spacing: 14) {
                 if model.selectedTool == .jwt {
                     HStack(spacing: 10) {
@@ -412,10 +400,11 @@ private struct ParserToolsPanelView: View {
                             .foregroundStyle(theme.text.primary.color)
                     }
                     .padding(.horizontal, 14)
-                    .frame(width: 320, height: 40)
-                    .background(theme.card.fill.color.opacity(0.72), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .frame(maxWidth: 320)
+                    .frame(height: 40)
+                    .background(theme.card.fill.color.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .stroke(theme.card.border.color.opacity(0.54), lineWidth: 1)
                     }
                     .accessibilityIdentifier("parser-tools.jwt-secret")
@@ -426,8 +415,10 @@ private struct ParserToolsPanelView: View {
             }
             .frame(height: 42)
 
+            editorPane
+                .frame(minHeight: 120, maxHeight: .infinity)
             resultPane
-                .frame(minHeight: 190)
+                .frame(minHeight: 120, maxHeight: .infinity)
         }
         .padding(18)
     }
@@ -439,17 +430,22 @@ private struct ParserToolsPanelView: View {
                     .font(.system(size: 10, weight: .bold))
                 Text(runButtonTitle)
                     .font(.system(size: 11.5, weight: .semibold))
+                Text("⌘↵")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .opacity(0.8)
             }
             .foregroundStyle(Color.white)
             .padding(.horizontal, 18)
             .frame(height: 40)
             .background(
                 model.canRun ? theme.interactiveAccent.color : theme.text.weak.color.opacity(0.28),
-                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
         }
         .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: reduceMotion))
         .disabled(!model.canRun)
+        .keyboardShortcut(.return, modifiers: .command)
+        .help("执行转换 (⌘↵)")
         .accessibilityIdentifier("parser-tools.run")
     }
 
@@ -499,10 +495,10 @@ private struct ParserToolsPanelView: View {
             }
             .background(theme.card.fill.color.opacity(0.3))
         }
-        .background(theme.card.fill.color.opacity(0.18), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .background(theme.card.fill.color.opacity(0.18), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(theme.card.border.color.opacity(0.58), lineWidth: 1)
         }
     }
@@ -541,10 +537,10 @@ private struct ParserToolsPanelView: View {
             .accessibilityIdentifier("parser-tools.result")
             .accessibilityValue(model.output)
         }
-        .background(theme.card.fill.color.opacity(0.2), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .background(theme.card.fill.color.opacity(0.2), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(theme.card.border.color.opacity(0.58), lineWidth: 1)
         }
     }
@@ -556,24 +552,25 @@ private struct ParserToolsPanelView: View {
     ) -> some View {
         HStack(spacing: 8) {
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(theme.text.primary.color)
             if !detail.isEmpty {
                 Text(detail)
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
                     .foregroundStyle(theme.text.weak.color)
             }
             Spacer()
             ForEach(actions) { item in
                 Button(action: item.action) {
                     Label(item.title, systemImage: item.symbol)
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(item.enabled ? theme.interactiveAccent.color : theme.text.weak.color.opacity(0.45))
-                        .padding(.horizontal, 9)
+                        .padding(.horizontal, 10)
                         .frame(height: 26)
                         .background(theme.card.fill.color.opacity(item.enabled ? 0.52 : 0.2), in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: reduceMotion))
                 .disabled(!item.enabled)
             }
         }
@@ -585,11 +582,16 @@ private struct ParserToolsPanelView: View {
     private func splitHandle(contentWidth: CGFloat) -> some View {
         Rectangle()
             .fill(Color.clear)
-            .frame(width: 8)
+            .frame(width: 12)
             .overlay {
-                Rectangle()
-                    .fill(theme.card.border.color.opacity(0.62))
-                    .frame(width: 1)
+                ZStack {
+                    Rectangle()
+                        .fill(theme.card.border.color.opacity(0.45))
+                        .frame(width: 1)
+                    Capsule()
+                        .fill(theme.interactiveAccent.color.opacity(0.65))
+                        .frame(width: 3, height: 32)
+                }
             }
             .contentShape(Rectangle())
             .highPriorityGesture(
@@ -628,10 +630,15 @@ private struct ParserToolsPanelView: View {
     }
 
     private var emptyResult: some View {
-        Text("暂无结果")
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(theme.text.weak.color)
-            .padding(24)
+        HStack(spacing: 8) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(theme.interactiveAccent.color.opacity(0.6))
+            Text("等待输入数据后生成解析结果")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(theme.text.weak.color)
+        }
+        .padding(24)
         .allowsHitTesting(false)
     }
 }
@@ -658,6 +665,7 @@ private struct ParserTextView: NSViewRepresentable {
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
         scrollView.borderType = .noBorder
 
         let textView = NSTextView()
@@ -696,15 +704,28 @@ private struct ParserTextView: NSViewRepresentable {
         return scrollView
     }
 
+    private static let maximumHighlightUTF16Length = 100_000
+    private static let stringRegex = try? NSRegularExpression(pattern: #"\"(?:\\.|[^\"\\])*\""#)
+    private static let keyRegex = try? NSRegularExpression(pattern: #"\"(?:\\.|[^\"\\])*\"(?=\s*:)"#)
+    private static let numberRegex = try? NSRegularExpression(pattern: #"(?<![A-Za-z])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"#)
+    private static let literalRegex = try? NSRegularExpression(pattern: #"\b(?:true|false|null)\b"#)
+
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? NSTextView else { return }
         context.coordinator.parent = self
         textView.isEditable = isEditable
+        var textDidUpdate = false
         if textView.string != text {
             let selected = textView.selectedRange()
+            textView.breakUndoCoalescing()
             textView.string = text
+            textView.undoManager?.removeAllActions()
             textView.setSelectedRange(NSRange(location: min(selected.location, text.utf16.count), length: 0))
+            textDidUpdate = true
         }
+        let appearanceKey = "\(theme.id.rawValue)-\(highlightsSyntax)"
+        guard textDidUpdate || context.coordinator.lastAppearanceKey != appearanceKey else { return }
+        context.coordinator.lastAppearanceKey = appearanceKey
         applyAppearance(to: textView)
         applyHighlighting(to: textView)
     }
@@ -731,38 +752,43 @@ private struct ParserTextView: NSViewRepresentable {
     }
 
     private func applyHighlighting(to textView: NSTextView) {
-        guard highlightsSyntax, !textView.string.isEmpty else {
-            textView.textStorage?.setAttributes(baseAttributes, range: NSRange(location: 0, length: textView.string.utf16.count))
+        let utf16Length = textView.string.utf16.count
+        guard highlightsSyntax, utf16Length > 0, utf16Length <= Self.maximumHighlightUTF16Length else {
+            textView.textStorage?.setAttributes(baseAttributes, range: NSRange(location: 0, length: utf16Length))
             return
         }
         let storage = textView.textStorage
-        let range = NSRange(location: 0, length: textView.string.utf16.count)
+        let range = NSRange(location: 0, length: utf16Length)
         storage?.beginEditing()
         storage?.setAttributes(baseAttributes, range: range)
-        highlight(#"\"(?:\\.|[^\"\\])*\""#, color: theme.text.success.color, in: textView)
-        highlight(#"\"(?:\\.|[^\"\\])*\"(?=\s*:)"#, color: theme.auxiliaryAccent.color, in: textView)
-        highlight(#"(?<![A-Za-z])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"#, color: theme.interactiveAccent.color, in: textView)
-        highlight(#"\b(?:true|false|null)\b"#, color: theme.text.permission.color, in: textView)
+        highlight(Self.stringRegex, color: theme.text.success.color, in: textView, range: range)
+        highlight(Self.keyRegex, color: theme.auxiliaryAccent.color, in: textView, range: range)
+        highlight(Self.numberRegex, color: theme.interactiveAccent.color, in: textView, range: range)
+        highlight(Self.literalRegex, color: theme.text.permission.color, in: textView, range: range)
         storage?.endEditing()
     }
 
-    private func highlight(_ pattern: String, color: Color, in textView: NSTextView) {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return }
-        let range = NSRange(location: 0, length: textView.string.utf16.count)
+    private func highlight(_ regex: NSRegularExpression?, color: Color, in textView: NSTextView, range: NSRange) {
+        guard let regex else { return }
+        let nsColor = NSColor(color)
         for match in regex.matches(in: textView.string, range: range) {
-            textView.textStorage?.addAttribute(.foregroundColor, value: NSColor(color), range: match.range)
+            textView.textStorage?.addAttribute(.foregroundColor, value: nsColor, range: match.range)
         }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ParserTextView
         var textView: NSTextView?
+        var lastAppearanceKey = ""
 
         init(parent: ParserTextView) { self.parent = parent }
 
         func textDidChange(_ notification: Notification) {
             guard parent.isEditable, let textView else { return }
             parent.text = textView.string
+            if parent.highlightsSyntax {
+                parent.applyHighlighting(to: textView)
+            }
         }
     }
 }

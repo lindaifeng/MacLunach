@@ -206,7 +206,9 @@ public struct DailyTaskRepository: Sendable {
     public init(storage: any FeatureStorage) { self.storage = storage }
     public func load() throws -> DailyTaskConfiguration {
         guard let snapshot = try storage.loadConfiguration() else { return .init() }
-        guard snapshot.schemaVersion == Self.schemaVersion else { return .init() }
+        guard snapshot.schemaVersion == Self.schemaVersion else {
+            throw FeatureStorageError.invalidSchemaVersion(snapshot.schemaVersion)
+        }
         return try JSONDecoder().decode(DailyTaskConfiguration.self, from: snapshot.data)
     }
     public func save(_ configuration: DailyTaskConfiguration) throws {

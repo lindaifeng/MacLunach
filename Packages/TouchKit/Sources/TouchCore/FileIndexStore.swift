@@ -30,10 +30,36 @@ public struct FileIndexRecord: Hashable, Sendable {
         self.modifiedAt = modifiedAt
         self.isDirectory = isDirectory
     }
+
+    init(
+        storedPath: String,
+        storedRootPath: String,
+        storedFileName: String,
+        contentType: String,
+        size: Int64,
+        createdAt: Date,
+        modifiedAt: Date,
+        isDirectory: Bool
+    ) {
+        self.path = storedPath
+        self.rootPath = storedRootPath
+        self.fileName = storedFileName
+        self.contentType = contentType
+        self.size = size
+        self.createdAt = createdAt
+        self.modifiedAt = modifiedAt
+        self.isDirectory = isDirectory
+    }
 }
 
 public actor FileIndexStore {
     private static let currentSchemaVersion = 2
+    public enum ReplacementScope: Sendable {
+        case root(String)
+        case subtree(String)
+        case all
+    }
+    private var replacementID: UUID?
 
     public enum IsolationReason: Sendable {
         case rebuild
@@ -54,10 +80,28 @@ public actor FileIndexStore {
     public init(databaseURL: URL) throws {
         try FileManager.default.createDirectory(at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         var handle: OpaquePointer?
-        guard sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
-            throw FileIndexStoreError.openFailed
+        let openCode = sqlite3_open_v2(
+            databaseURL.path,
+            &handle,
+            SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+            nil
+        )
+        guard openCode == SQLITE_OK, let handle else {
+            if let handle { sqlite3_close_v2(handle) }
+            throw Self.mappedError(code: openCode, fallback: .openFailed)
         }
+        sqlite3_busy_timeout(handle, 4_000)
         do {
+            try Self.execute(handle, sql: "PRAGMA cache_size = -2000;")
+            let existingVersion = try Self.schemaVersion(in: handle)
+            guard existingVersion <= Self.currentSchemaVersion else {
+                throw FileIndexStoreError.unsupportedSchemaVersion(existingVersion)
+            }
+            if existingVersion == Self.currentSchemaVersion, try Self.hasFilesTable(in: handle) {
+                database = handle
+                return
+            }
+
             try Self.execute(handle, sql: """
             BEGIN IMMEDIATE TRANSACTION;
             CREATE TABLE IF NOT EXISTS files (
@@ -162,11 +206,54 @@ public actor FileIndexStore {
         timestamp: Date = .now
     ) throws -> (store: FileIndexStore, didRecover: Bool) {
         do {
-            return (try FileIndexStore(databaseURL: databaseURL), false)
+            let store = try FileIndexStore(databaseURL: databaseURL)
+            pruneIsolatedDatabases(near: databaseURL, keepLatestCorruptCount: 1, keepLatestRecoveryCount: 0)
+            return (store, false)
+        } catch FileIndexStoreError.databaseLocked {
+            throw FileIndexStoreError.databaseLocked
+        } catch let FileIndexStoreError.unsupportedSchemaVersion(version) {
+            throw FileIndexStoreError.unsupportedSchemaVersion(version)
         } catch {
             _ = try isolateDatabase(at: databaseURL, reason: .corruption, timestamp: timestamp)
+            pruneIsolatedDatabases(near: databaseURL, keepLatestCorruptCount: 1, keepLatestRecoveryCount: 0)
             return (try FileIndexStore(databaseURL: databaseURL), true)
         }
+    }
+
+    public static func pruneIsolatedDatabases(
+        near databaseURL: URL,
+        keepLatestCorruptCount: Int = 1,
+        keepLatestRecoveryCount: Int = 0
+    ) {
+        let directory = databaseURL.deletingLastPathComponent()
+        let baseName = databaseURL.deletingPathExtension().lastPathComponent
+        let fileManager = FileManager.default
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        func prune(prefix: String, keepCount: Int) {
+            let mainFiles = urls.filter {
+                $0.lastPathComponent.hasPrefix(prefix) && $0.pathExtension == "sqlite"
+            }.sorted { lhs, rhs in
+                let leftDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let rightDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if leftDate != rightDate { return leftDate > rightDate }
+                return lhs.lastPathComponent > rhs.lastPathComponent
+            }
+            guard mainFiles.count > max(0, keepCount) else { return }
+            for obsolete in mainFiles.dropFirst(max(0, keepCount)) {
+                try? fileManager.removeItem(at: obsolete)
+                for suffix in ["-wal", "-shm"] {
+                    try? fileManager.removeItem(atPath: obsolete.path + suffix)
+                }
+            }
+        }
+
+        prune(prefix: "\(baseName).corrupt-", keepCount: keepLatestCorruptCount)
+        prune(prefix: "\(baseName).recovery-", keepCount: keepLatestRecoveryCount)
     }
 
     @discardableResult
@@ -210,6 +297,63 @@ public actor FileIndexStore {
             try? Self.execute(database, sql: "ROLLBACK")
             throw error
         }
+    }
+
+    /// 临时表在此连接中隔离，查询只读取上一次发布的 files。
+    public func beginReplacement() throws -> UUID {
+        guard replacementID == nil else { throw FileIndexStoreError.executionFailed }
+        try Self.execute(database, sql: "CREATE TEMP TABLE IF NOT EXISTS replacement_files AS SELECT * FROM files WHERE 0")
+        try Self.execute(database, sql: "CREATE UNIQUE INDEX IF NOT EXISTS replacement_path ON replacement_files(path)")
+        try Self.execute(database, sql: "DELETE FROM replacement_files")
+        let id = UUID()
+        replacementID = id
+        return id
+    }
+
+    public func stage(_ records: [FileIndexRecord], replacement id: UUID) throws {
+        guard replacementID == id else { throw FileIndexStoreError.executionFailed }
+        try Self.execute(database, sql: "BEGIN IMMEDIATE TRANSACTION")
+        do {
+            let statement = try prepare(Self.upsertSQL.replacingOccurrences(of: "INSERT INTO files", with: "INSERT INTO replacement_files"))
+            defer { sqlite3_finalize(statement) }
+            for record in records {
+                try Task.checkCancellation()
+                try bind(record, to: statement)
+                guard sqlite3_step(statement) == SQLITE_DONE else { throw FileIndexStoreError.executionFailed }
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+            }
+            try Self.execute(database, sql: "COMMIT")
+        } catch {
+            try? Self.execute(database, sql: "ROLLBACK")
+            throw error
+        }
+    }
+
+    public func publishReplacement(_ id: UUID, scope: ReplacementScope) throws {
+        guard replacementID == id else { throw FileIndexStoreError.executionFailed }
+        try Task.checkCancellation()
+        try Self.execute(database, sql: "BEGIN IMMEDIATE TRANSACTION")
+        do {
+            switch scope {
+            case let .root(path): try delete(root: path)
+            case let .subtree(path): try delete(subtree: path)
+            case .all: try Self.execute(database, sql: "DELETE FROM files")
+            }
+            try Self.execute(database, sql: "INSERT INTO files SELECT * FROM replacement_files")
+            try Self.execute(database, sql: "DELETE FROM replacement_files")
+            try Self.execute(database, sql: "COMMIT")
+            replacementID = nil
+        } catch {
+            try? Self.execute(database, sql: "ROLLBACK")
+            throw error
+        }
+    }
+
+    public func discardReplacement(_ id: UUID) throws {
+        guard replacementID == id else { return }
+        try Self.execute(database, sql: "DELETE FROM replacement_files")
+        replacementID = nil
     }
 
     public func search(_ query: String, limit: Int) throws -> [FileIndexRecord] {
@@ -263,9 +407,11 @@ public actor FileIndexStore {
         while sqlite3_step(statement) == SQLITE_ROW {
             let path = String(cString: sqlite3_column_text(statement, 0))
             let rootPath = String(cString: sqlite3_column_text(statement, 1))
+            let fileName = String(cString: sqlite3_column_text(statement, 2))
             let record = FileIndexRecord(
-                path: path,
-                rootPath: rootPath,
+                storedPath: path,
+                storedRootPath: rootPath,
+                storedFileName: fileName,
                 contentType: String(cString: sqlite3_column_text(statement, 3)),
                 size: sqlite3_column_int64(statement, 4),
                 createdAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 5)),
@@ -286,6 +432,13 @@ public actor FileIndexStore {
 
     public func schemaVersion() throws -> Int {
         try Self.schemaVersion(in: database)
+    }
+
+    /// 主动释放 SQLite 在内存中保留的 page 缓存并通知系统收缩内存。
+    public func shrinkMemory() {
+        guard let database else { return }
+        sqlite3_db_release_memory(database)
+        try? Self.execute(database, sql: "PRAGMA shrink_memory;")
     }
 
     public func close() throws {
@@ -398,16 +551,55 @@ public actor FileIndexStore {
     }
 
     private static func execute(_ database: OpaquePointer?, sql: String) throws {
-        guard sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK else { throw FileIndexStoreError.executionFailed }
+        let code = sqlite3_exec(database, sql, nil, nil, nil)
+        guard code == SQLITE_OK else {
+            throw mappedError(code: code, fallback: .executionFailed)
+        }
+    }
+
+    private static func hasFilesTable(in database: OpaquePointer?) throws -> Bool {
+        var statement: OpaquePointer?
+        let prepCode = sqlite3_prepare_v2(
+            database,
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='files'",
+            -1,
+            &statement,
+            nil
+        )
+        guard prepCode == SQLITE_OK, let statement else {
+            throw mappedError(code: prepCode, fallback: .executionFailed)
+        }
+        defer { sqlite3_finalize(statement) }
+        let stepCode = sqlite3_step(statement)
+        guard stepCode == SQLITE_ROW else {
+            throw mappedError(code: stepCode, fallback: .executionFailed)
+        }
+        return sqlite3_column_int(statement, 0) > 0
     }
 
     private static func schemaVersion(in database: OpaquePointer?) throws -> Int {
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(database, "PRAGMA user_version", -1, &statement, nil) == SQLITE_OK,
-              let statement else { throw FileIndexStoreError.executionFailed }
+        let prepCode = sqlite3_prepare_v2(database, "PRAGMA user_version", -1, &statement, nil)
+        guard prepCode == SQLITE_OK, let statement else {
+            throw mappedError(code: prepCode, fallback: .executionFailed)
+        }
         defer { sqlite3_finalize(statement) }
-        guard sqlite3_step(statement) == SQLITE_ROW else { throw FileIndexStoreError.executionFailed }
+        let stepCode = sqlite3_step(statement)
+        guard stepCode == SQLITE_ROW else {
+            throw mappedError(code: stepCode, fallback: .executionFailed)
+        }
         return Int(sqlite3_column_int(statement, 0))
+    }
+
+    private static func mappedError(code: Int32, fallback: FileIndexStoreError) -> FileIndexStoreError {
+        switch code & 0xFF {
+        case SQLITE_BUSY, SQLITE_LOCKED:
+            .databaseLocked
+        case SQLITE_CORRUPT, SQLITE_NOTADB:
+            .corruptDatabase
+        default:
+            fallback
+        }
     }
 
     private func prepare(_ sql: String) throws -> OpaquePointer {
@@ -439,8 +631,10 @@ public actor FileIndexStore {
     }
 }
 
-public enum FileIndexStoreError: Error, Sendable {
+public enum FileIndexStoreError: Error, Sendable, Equatable {
     case openFailed
+    case databaseLocked
+    case corruptDatabase
     case executionFailed
     case closeFailed
     case unsupportedSchemaVersion(Int)

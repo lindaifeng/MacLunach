@@ -137,6 +137,84 @@ private struct PerformingPlugin: FeaturePlugin {
     )
 }
 
+@Test func registrationReportSeparatesAcceptedPluginsFromRejectedOnes() {
+    let valid = Plugin(
+        manifest: .init(
+            id: "me.touch.valid",
+            name: "Valid",
+            summary: "Valid",
+            symbolName: "checkmark",
+            defaultOrder: 0,
+            defaultShortcut: .init(modifiers: [], key: "v")
+        ),
+        state: .available
+    )
+    let invalid = Plugin(
+        manifest: .init(
+            id: "invalid",
+            name: "Invalid",
+            summary: "Invalid",
+            symbolName: "xmark",
+            defaultOrder: 1,
+            defaultShortcut: .init(modifiers: [], key: "x")
+        ),
+        state: .available
+    )
+
+    let report = FeatureRegistry.registrationReport(for: [valid, invalid])
+
+    #expect(report.acceptedPlugins.map { $0.manifest.id } == ["me.touch.valid"])
+    #expect(report.rejectedPluginIDs == ["invalid"])
+    #expect(report.errors == [.invalidManifest(pluginID: "invalid", issues: [.invalidID])])
+}
+
+@Test func registryReordersByFeatureIDEvenWhenAPluginIsRejected() async {
+    let first = Plugin(
+        manifest: .init(
+            id: "me.touch.first",
+            name: "First",
+            summary: "First",
+            symbolName: "1.circle",
+            defaultOrder: 0,
+            defaultShortcut: .init(modifiers: [], key: "1")
+        ),
+        state: .available
+    )
+    let second = Plugin(
+        manifest: .init(
+            id: "me.touch.second",
+            name: "Second",
+            summary: "Second",
+            symbolName: "2.circle",
+            defaultOrder: 1,
+            defaultShortcut: .init(modifiers: [], key: "2")
+        ),
+        state: .available
+    )
+    let rejected = Plugin(
+        manifest: .init(
+            id: "invalid",
+            name: "Rejected",
+            summary: "Rejected",
+            symbolName: "xmark",
+            defaultOrder: 2,
+            defaultShortcut: .init(modifiers: [], key: "3")
+        ),
+        state: .available
+    )
+
+    let registry = FeatureRegistry(plugins: [rejected, first, second])
+    #expect(await registry.entries.map { $0.manifest.id } == ["me.touch.first", "me.touch.second"])
+
+    // 被拒插件不在 entries 里：以它的 ID 请求重排必须是无操作，而不是错改别的功能。
+    await registry.move(sourceID: "invalid", before: "me.touch.first")
+    #expect(await registry.entries.map { $0.manifest.id } == ["me.touch.first", "me.touch.second"])
+
+    await registry.move(sourceID: "me.touch.second", before: "me.touch.first")
+    #expect(await registry.entries.map { $0.manifest.id } == ["me.touch.second", "me.touch.first"])
+    #expect(await registry.preferences().order == ["me.touch.second", "me.touch.first"])
+}
+
 @Test func registryRejectsPluginThatRequiresANewerHost() async {
     let plugin = Plugin(
         manifest: .init(

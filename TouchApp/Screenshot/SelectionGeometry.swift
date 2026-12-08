@@ -172,6 +172,33 @@ enum SelectionGeometry {
         }
     }
 
+    static let defaultBorderHitWidth: CGFloat = 8
+
+    static func isPointOnBorder(
+        _ point: CGPoint,
+        of rect: CGRect,
+        hitWidth: CGFloat = defaultBorderHitWidth
+    ) -> Bool {
+        guard rect.width > 0, rect.height > 0 else { return false }
+        let outer = rect.insetBy(dx: -hitWidth / 2, dy: -hitWidth / 2)
+        let inner = rect.insetBy(dx: hitWidth / 2, dy: hitWidth / 2)
+        return outer.contains(point) && !inner.contains(point)
+    }
+
+    static func borderRects(
+        for rect: CGRect,
+        hitWidth: CGFloat = defaultBorderHitWidth
+    ) -> [CGRect] {
+        guard rect.width > 0, rect.height > 0 else { return [] }
+        let half = hitWidth / 2
+        return [
+            CGRect(x: rect.minX - half, y: rect.minY - half, width: rect.width + hitWidth, height: hitWidth),
+            CGRect(x: rect.minX - half, y: rect.maxY - half, width: rect.width + hitWidth, height: hitWidth),
+            CGRect(x: rect.minX - half, y: rect.minY - half, width: hitWidth, height: rect.height + hitWidth),
+            CGRect(x: rect.maxX - half, y: rect.minY - half, width: hitWidth, height: rect.height + hitWidth)
+        ]
+    }
+
     static func labelFrame(
         pointer: CGPoint,
         labelSize: CGSize,

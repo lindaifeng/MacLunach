@@ -3,9 +3,11 @@ import ScreenshotFeature
 
 @MainActor
 final class SelectionOverlayView: NSView {
+    private let frozenImage: CGImage?
     private let display: ScreenshotDisplayDescriptor
     private weak var controller: SelectionOverlayController?
     private let sizeLabel = NSTextField(labelWithString: "")
+    private let colorStatusLabel = ToolHoverLabelView()
     private let toolHoverLabel = ToolHoverLabelView()
     private let toolbar: SelectionToolbarView
     private var selection: CGRect?
@@ -14,13 +16,15 @@ final class SelectionOverlayView: NSView {
     private var showsLabel = false
     private var annotations: [SelectionAnnotation] = []
     private var selectedAnnotationID: UUID?
+    private var selectedToolbarItem: SelectionToolbarItem?
     private var trackingAreaReference: NSTrackingArea?
     private var inlineTextEditor: SelectionInlineTextEditor?
 
-    init(display: ScreenshotDisplayDescriptor, controller: SelectionOverlayController) {
+    init(display: ScreenshotDisplayDescriptor, controller: SelectionOverlayController, frozenImage: CGImage? = nil, configuration: ScreenshotFeatureConfiguration = .init()) {
+        self.frozenImage = frozenImage
         self.display = display
         self.controller = controller
-        toolbar = SelectionToolbarView(delegate: controller)
+        toolbar = SelectionToolbarView(delegate: controller, configuration: configuration)
         super.init(frame: .zero)
         wantsLayer = true
         identifier = NSUserInterfaceItemIdentifier("screenshot.selection.overlay-view")
@@ -44,6 +48,9 @@ final class SelectionOverlayView: NSView {
 
         toolbar.isHidden = true
         addSubview(toolbar)
+        colorStatusLabel.isHidden = true
+        colorStatusLabel.setAccessibilityIdentifier("screenshot.selection.color-value")
+        addSubview(colorStatusLabel, positioned: .above, relativeTo: toolbar)
 
         toolHoverLabel.isHidden = true
         toolHoverLabel.identifier = NSUserInterfaceItemIdentifier("screenshot.selection.toolbar.hover-label")
@@ -57,6 +64,7 @@ final class SelectionOverlayView: NSView {
     required init?(coder: NSCoder) { nil }
 
     override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var isFlipped: Bool { false }
 
     var containsCurrentFirstResponder: Bool {
@@ -100,6 +108,7 @@ final class SelectionOverlayView: NSView {
         self.showsLabel = showsLabel && !showsToolbar
         self.annotations = annotations
         self.selectedAnnotationID = selectedAnnotationID
+        self.selectedToolbarItem = selectedToolbarItem
         window?.invalidateCursorRects(for: self)
         updateSizeLabel()
         updateToolbar(
@@ -168,6 +177,8 @@ final class SelectionOverlayView: NSView {
         return true
     }
 
+    var isEditingInlineText: Bool { inlineTextEditor != nil }
+
     func updateInlineTextStyle(fontSize: Double, color: ScreenshotAnnotationColor) {
         inlineTextEditor?.updateStyle(fontSize: fontSize, color: color)
     }
@@ -178,6 +189,15 @@ final class SelectionOverlayView: NSView {
 
     func cancelInlineTextEditing() {
         inlineTextEditor?.finish(commit: false)
+    }
+
+    func prepareForClose() {
+        if let inlineTextEditor {
+            inlineTextEditor.onFinish = nil
+            inlineTextEditor.removeFromSuperview()
+            self.inlineTextEditor = nil
+        }
+        toolbar.dismissOptions()
     }
 
     private func desktopRect(for local: CGRect) -> CGRect {
@@ -191,6 +211,10 @@ final class SelectionOverlayView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        if let frozenImage, let context = NSGraphicsContext.current?.cgContext {
+            context.interpolationQuality = .none
+            context.draw(frozenImage, in: bounds)
+        }
         let mask = NSBezierPath(rect: bounds)
         if let selection, let localSelection = localRect(for: selection) {
             mask.appendRect(localSelection)
@@ -204,10 +228,18 @@ final class SelectionOverlayView: NSView {
         drawAnnotations(annotations, clippedTo: localSelection)
         drawSelectedAnnotation()
 
-        NSColor(calibratedRed: 0, green: 0.60, blue: 1, alpha: 1).setStroke()
-        let border = NSBezierPath(rect: localSelection.insetBy(dx: 0.5, dy: 0.5))
-        border.lineWidth = 1
-        border.stroke()
+        let isOnBorder = SelectionGeometry.isPointOnBorder(pointer, of: selection, hitWidth: 8) && selectedToolbarItem == nil
+        if isOnBorder {
+            NSColor(calibratedRed: 0.1, green: 0.70, blue: 1.0, alpha: 1).setStroke()
+            let highlight = NSBezierPath(rect: localSelection.insetBy(dx: 0.5, dy: 0.5))
+            highlight.lineWidth = 2
+            highlight.stroke()
+        } else {
+            NSColor(calibratedRed: 0, green: 0.60, blue: 1, alpha: 1).setStroke()
+            let border = NSBezierPath(rect: localSelection.insetBy(dx: 0.5, dy: 0.5))
+            border.lineWidth = 1
+            border.stroke()
+        }
 
         for center in SelectionGeometry.handleCenters(for: selection).values {
             guard displayBounds.contains(center) else { continue }
@@ -631,8 +663,54 @@ final class SelectionOverlayView: NSView {
         path.line(to: second)
     }
 
+    private static let moveCursor: NSCursor = {
+        let size = NSSize(width: 22, height: 22)
+        let image = NSImage(size: size, flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            if let symbol = NSImage(systemSymbolName: "arrow.up.and.down.and.arrow.left.and.right", accessibilityDescription: "移动选区") {
+                let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .bold)
+                let img = symbol.withSymbolConfiguration(config) ?? symbol
+                ctx.saveGState()
+                ctx.setShadow(offset: CGSize(width: 0, height: -0.5), blur: 1.5, color: NSColor.black.withAlphaComponent(0.6).cgColor)
+                img.draw(in: CGRect(x: 2, y: 2, width: 18, height: 18))
+                ctx.restoreGState()
+                return true
+            }
+            return false
+        }
+        return NSCursor(image: image, hotSpot: NSPoint(x: 11, y: 11))
+    }()
+
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: .crosshair)
+
+        if let selection, let localSelection = localRect(for: selection) {
+            if selectedToolbarItem == nil {
+                // 仅在选区四条边框线上设置十字拖动图标光标，框内部保留为正常编辑区
+                for borderRect in SelectionGeometry.borderRects(for: localSelection, hitWidth: 8) {
+                    addCursorRect(borderRect, cursor: Self.moveCursor)
+                }
+            }
+
+            // 8 个控制点手柄设置缩放光标，优先级高于边框
+            let hitSize: CGFloat = 14
+            for (handle, center) in SelectionGeometry.handleCenters(for: selection) {
+                guard displayBounds.contains(center) else { continue }
+                let local = localPoint(for: center)
+                let handleRect = CGRect(x: local.x - hitSize / 2, y: local.y - hitSize / 2, width: hitSize, height: hitSize)
+                let cursor: NSCursor
+                switch handle {
+                case .left, .right:
+                    cursor = .resizeLeftRight
+                case .top, .bottom:
+                    cursor = .resizeUpDown
+                default:
+                    cursor = .crosshair
+                }
+                addCursorRect(handleRect, cursor: cursor)
+            }
+        }
+
         if let selectedAnnotationID,
            let annotation = annotations.first(where: { $0.id == selectedAnnotationID }),
            let desktopRect = annotation.calloutBoxRect,
@@ -656,21 +734,37 @@ final class SelectionOverlayView: NSView {
         }
     }
 
-    override func mouseEntered(with event: NSEvent) { notifyMouseMoved(event) }
+    override func mouseEntered(with event: NSEvent) {
+        if window?.isKeyWindow == false {
+            window?.makeKey()
+        }
+        notifyMouseMoved(event)
+    }
     override func mouseMoved(with event: NSEvent) { notifyMouseMoved(event) }
 
     override func mouseDown(with event: NSEvent) {
         commitInlineTextEditing()
+        if window?.isKeyWindow == false {
+            window?.makeKey()
+        }
         window?.makeFirstResponder(self)
         controller?.mouseDown(on: display.id, at: desktopPoint(for: event))
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let selection, SelectionGeometry.isPointOnBorder(desktopPoint(for: event), of: selection, hitWidth: 8), selectedToolbarItem == nil {
+            Self.moveCursor.set()
+        }
         controller?.mouseDragged(on: display.id, to: desktopPoint(for: event))
     }
 
     override func mouseUp(with event: NSEvent) {
+        window?.invalidateCursorRects(for: self)
         controller?.mouseUp()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        controller?.rightMouseDown(on: display.id, at: desktopPoint(for: event))
     }
 
     override func keyDown(with event: NSEvent) {
@@ -693,6 +787,11 @@ final class SelectionOverlayView: NSView {
 
     override func keyUp(with event: NSEvent) {
         controller?.keyUp(event)
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        // Option 按下/松开需要立即反映到悬停选区（强制整窗或恢复区域收紧）。
+        controller?.flagsChanged(event)
     }
 
     private func notifyMouseMoved(_ event: NSEvent) {
@@ -771,6 +870,7 @@ final class SelectionOverlayView: NSView {
               let selection,
               let localSelection = localRect(for: selection) else {
             toolbar.isHidden = true
+            colorStatusLabel.isHidden = true
             toolHoverLabel.isHidden = true
             window?.invalidateCursorRects(for: self)
             return
@@ -791,6 +891,14 @@ final class SelectionOverlayView: NSView {
             annotationOptions: annotationOptions
         )
         toolbar.showStatus(status)
+        colorStatusLabel.isHidden = selectedItem != .colorPicker
+        if selectedItem == .colorPicker {
+            colorStatusLabel.title = status
+            colorStatusLabel.setAccessibilityLabel(status)
+            let width = min(bounds.width, colorStatusLabel.preferredWidth)
+            let y = toolbar.frame.maxY + 6 + 26 <= bounds.maxY ? toolbar.frame.maxY + 6 : max(0, toolbar.frame.minY - 32)
+            colorStatusLabel.frame = CGRect(x: min(max(0, toolbar.frame.midX - width / 2), bounds.maxX - width), y: y, width: width, height: 26)
+        }
         window?.invalidateCursorRects(for: self)
     }
 
@@ -1019,11 +1127,25 @@ private final class SelectionInlineTextEditor: NSTextView {
 
     func handleRoutedKeyDown(_ event: NSEvent) {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if modifiers == .command,
-           event.charactersIgnoringModifiers?.lowercased() == "v",
-           let value = NSPasteboard.general.string(forType: .string) {
-            insertText(value, replacementRange: selectedRange())
-            return
+        if modifiers == .command, let key = event.charactersIgnoringModifiers?.lowercased() {
+            switch key {
+            case "v":
+                if let value = NSPasteboard.general.string(forType: .string) {
+                    insertText(value, replacementRange: selectedRange())
+                }
+                return
+            case "c":
+                copy(nil)
+                return
+            case "x":
+                cut(nil)
+                return
+            case "a":
+                selectAll(nil)
+                return
+            default:
+                break
+            }
         }
         if event.keyCode == 51 || event.keyCode == 117 {
             let range = selectedRange()

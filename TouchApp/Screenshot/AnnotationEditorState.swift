@@ -143,6 +143,10 @@ final class AnnotationEditorState: ObservableObject {
     @Published private(set) var pendingCropPoints: [ScreenshotAnnotationPoint]?
     @Published var selectedTool: AnnotationEditorTool = .select
     @Published private(set) var saveStatus: AnnotationEditorSaveStatus = .idle
+    @Published var isShowingCloseConfirmation = false
+    @Published var editorErrorMessage: String?
+    var onSaveClose: (@MainActor () -> Void)?
+    var onDiscardClose: (@MainActor () -> Void)?
 
     private var history: AnnotationCommandHistory
     private var savedDocument: AnnotationDocument
@@ -359,7 +363,7 @@ final class AnnotationEditorState: ObservableObject {
             points: normalizedPoints,
             style: .init(
                 color: kind == .highlighter ? .yellow : .red,
-                lineWidth: kind == .highlighter ? 14 : 3
+                lineWidth: kind == .mosaic ? 24 : (kind == .highlighter ? 14 : 3)
             ),
             text: defaultText(for: kind),
             mosaic: kind == .mosaic ? .init() : nil,

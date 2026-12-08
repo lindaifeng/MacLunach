@@ -25,11 +25,12 @@ struct WindowSnapResolver: Sendable {
         self.releaseThreshold = max(0, releaseThreshold)
     }
 
-    func candidate(at point: CGPoint) -> WindowSnapMatch? {
-        for window in windows where window.isOnScreen {
-            if let bundleID = window.ownerBundleIdentifier,
-               excludedBundleIdentifiers.contains(bundleID) {
-                continue
+    /// 指针处按前后顺序返回全部窗口（最上层在前），供 Tab 循环切换堆叠窗口使用。
+    func candidates(at point: CGPoint) -> [WindowSnapMatch] {
+        windows.enumerated().compactMap { order, window -> (layer: Int, order: Int, match: WindowSnapMatch)? in
+            guard window.isOnScreen,
+                  !(window.ownerBundleIdentifier.map(excludedBundleIdentifiers.contains) ?? false) else {
+                return nil
             }
             let frame = CGRect(
                 x: window.frame.x,
@@ -37,10 +38,21 @@ struct WindowSnapResolver: Sendable {
                 width: window.frame.width,
                 height: window.frame.height
             )
-            guard frame.width > 0, frame.height > 0, frame.contains(point) else { continue }
-            return WindowSnapMatch(windowID: window.id, frame: frame, title: window.title)
+            guard frame.width >= 24, frame.height >= 18, frame.contains(point) else { return nil }
+            let match = WindowSnapMatch(windowID: window.id, frame: frame, title: window.title)
+            return (window.windowLayer, order, match)
         }
-        return nil
+        .sorted { lhs, rhs in
+            // windowLayer 优先；同层时 ScreenCaptureKit 数组靠前的窗口在前。
+            if lhs.layer != rhs.layer { return lhs.layer > rhs.layer }
+            return lhs.order < rhs.order
+        }
+        .map(\.match)
+    }
+
+    /// 指针处最上层的窗口。悬停默认吸附到它，堆叠切换由 candidates 提供。
+    func candidate(at point: CGPoint) -> WindowSnapMatch? {
+        candidates(at: point).first
     }
 
     func shouldReleaseSnap(from origin: CGPoint, to current: CGPoint) -> Bool {

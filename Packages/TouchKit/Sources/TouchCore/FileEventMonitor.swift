@@ -7,8 +7,16 @@ public enum FileIndexEvent: Sendable, Hashable {
 }
 
 public final class FileEventMonitor: @unchecked Sendable {
+    private final class CallbackBox: Sendable {
+        let handler: @Sendable (FileIndexEvent) -> Void
+        init(handler: @escaping @Sendable (FileIndexEvent) -> Void) {
+            self.handler = handler
+        }
+    }
+
+    private let lock = NSLock()
+    private let callbackQueue = DispatchQueue(label: "me.touch.fsevents", qos: .utility)
     private var stream: FSEventStreamRef?
-    private var handler: (@Sendable (FileIndexEvent) -> Void)?
 
     public init() {}
 
@@ -16,36 +24,50 @@ public final class FileEventMonitor: @unchecked Sendable {
 
     public func start(roots: [URL], handler: @escaping @Sendable (FileIndexEvent) -> Void) {
         stop()
-        self.handler = handler
+        guard !roots.isEmpty else { return }
+        let box = CallbackBox(handler: handler)
         let paths = roots.map(\.path) as CFArray
         var context = FSEventStreamContext(
             version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
+            info: Unmanaged.passUnretained(box).toOpaque(),
+            retain: { pointer in
+                guard let pointer else { return nil }
+                return UnsafeRawPointer(Unmanaged<CallbackBox>.fromOpaque(pointer).retain().toOpaque())
+            },
+            release: { pointer in
+                guard let pointer else { return }
+                Unmanaged<CallbackBox>.fromOpaque(pointer).release()
+            },
             copyDescription: nil
         )
-        stream = FSEventStreamCreate(
-            kCFAllocatorDefault,
-            Self.handleEvents,
-            &context,
-            paths,
-            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-            0.2,
-            UInt32(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes)
-        )
-        guard let stream else { return }
-        FSEventStreamSetDispatchQueue(stream, DispatchQueue.global(qos: .utility))
-        FSEventStreamStart(stream)
+        let createdStream = withExtendedLifetime(box) {
+            FSEventStreamCreate(
+                kCFAllocatorDefault,
+                Self.handleEvents,
+                &context,
+                paths,
+                FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+                0.2,
+                UInt32(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes)
+            )
+        }
+        guard let createdStream else { return }
+        lock.lock()
+        stream = createdStream
+        lock.unlock()
+        FSEventStreamSetDispatchQueue(createdStream, callbackQueue)
+        FSEventStreamStart(createdStream)
     }
 
     public func stop() {
-        guard let stream else { return }
-        FSEventStreamStop(stream)
-        FSEventStreamInvalidate(stream)
-        FSEventStreamRelease(stream)
-        self.stream = nil
-        handler = nil
+        lock.lock()
+        let activeStream = stream
+        stream = nil
+        lock.unlock()
+        guard let activeStream else { return }
+        FSEventStreamStop(activeStream)
+        FSEventStreamInvalidate(activeStream)
+        FSEventStreamRelease(activeStream)
     }
 
     public static func coalescedRoots(_ eventPaths: [String]) -> [String] {
@@ -62,7 +84,7 @@ public final class FileEventMonitor: @unchecked Sendable {
 
     private static let handleEvents: FSEventStreamCallback = { _, info, count, paths, flags, _ in
         guard let info else { return }
-        let monitor = Unmanaged<FileEventMonitor>.fromOpaque(info).takeUnretainedValue()
+        let box = Unmanaged<CallbackBox>.fromOpaque(info).takeUnretainedValue()
         let eventPaths = unsafeBitCast(paths, to: NSArray.self) as? [String] ?? []
         let eventFlags = UnsafeBufferPointer(start: flags, count: Int(count))
         for (path, flag) in zip(eventPaths, eventFlags) {
@@ -70,7 +92,7 @@ public final class FileEventMonitor: @unchecked Sendable {
             let requiresRescan = flag & FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs) != 0
                 || flag & FSEventStreamEventFlags(kFSEventStreamEventFlagUserDropped) != 0
                 || flag & FSEventStreamEventFlags(kFSEventStreamEventFlagKernelDropped) != 0
-            monitor.handler?(requiresRescan ? .rescanRequired(url) : .changed(url))
+            box.handler(requiresRescan ? .rescanRequired(url) : .changed(url))
         }
     }
 }

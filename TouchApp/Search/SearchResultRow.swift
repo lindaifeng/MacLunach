@@ -45,30 +45,28 @@ enum SearchResultHighlighting {
     }
 }
 
+private struct LoadedSearchIcon: @unchecked Sendable { let image: NSImage }
+
 @MainActor
 private final class SearchIconCache {
     static let shared = SearchIconCache()
     private let cache = NSCache<NSString, NSImage>()
+    private static let queue = DispatchQueue(label: "me.touch.search-icons", qos: .utility)
 
-    func icon(for result: SearchResult) -> NSImage {
+    init() { cache.countLimit = 256 }
+
+    func icon(for result: SearchResult) async -> NSImage {
         let key = "\(result.kind)-\(result.iconCacheKey)" as NSString
         if let cached = cache.object(forKey: key) { return cached }
-        let image: NSImage
-        if result.path.isEmpty {
-            let symbolName: String
-            switch result.kind {
-            case .action: symbolName = "bolt.fill"
-            case .application: symbolName = "app"
-            case .file: symbolName = "doc"
+        let path = result.path
+        let icon: LoadedSearchIcon = await withCheckedContinuation { continuation in
+            Self.queue.async {
+                continuation.resume(returning: LoadedSearchIcon(image: NSWorkspace.shared.icon(forFile: path)))
             }
-            image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
-                ?? NSImage()
-        } else {
-            image = NSWorkspace.shared.icon(forFile: result.path)
         }
-        image.size = NSSize(width: 34, height: 34)
-        cache.setObject(image, forKey: key)
-        return image
+        icon.image.size = NSSize(width: 34, height: 34)
+        if !Task.isCancelled { cache.setObject(icon.image, forKey: key) }
+        return icon.image
     }
 }
 
@@ -79,13 +77,16 @@ struct SearchResultRow: View {
     let theme: ThemeDefinition
     let action: () -> Void
 
+    @State private var isHovered = false
+    @State private var loadedIcon: NSImage?
+
     var body: some View {
         HStack(spacing: 14) {
             resultIcon
 
             VStack(alignment: .leading, spacing: 3) {
                 highlightedTitle
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 15.5, weight: .semibold))
                     .lineLimit(1)
                 Text(result.subtitle)
                     .font(.system(size: 12, weight: .regular))
@@ -96,22 +97,38 @@ struct SearchResultRow: View {
             Spacer(minLength: 12)
             if isSelected {
                 Text(result.kind == .action ? "↩ 执行" : "↩ 打开  ⌘↩ 显示")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(theme.text.secondary.color)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(theme.card.fill.color.opacity(0.6), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
         }
         .padding(.horizontal, 14)
         .frame(height: 56)
-        .background(isSelected ? theme.card.selectedFill.color : .clear, in: RoundedRectangle(cornerRadius: 12))
+        .background(
+            isSelected ? theme.card.selectedFill.color : (isHovered ? theme.card.fill.color.opacity(0.35) : .clear),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(theme.accent.color.opacity(0.32), lineWidth: 1)
+            }
+        }
         .overlay(alignment: .leading) {
             if isSelected {
                 Capsule()
                     .fill(theme.accent.color)
-                    .frame(width: 2, height: 28)
+                    .frame(width: 3, height: 26)
+                    .padding(.leading, 2)
             }
         }
         .contentShape(Rectangle())
         .onTapGesture(perform: action)
+        .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: isSelected)
+        .animation(.easeOut(duration: 0.12), value: isHovered)
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isButton)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -128,13 +145,23 @@ struct SearchResultRow: View {
                 pluginID: String(result.id.dropFirst(featurePrefix.count)),
                 fallbackSymbolName: "bolt.fill",
                 size: 34,
-                fallbackColor: theme.icon.primary.color
+                fallbackColor: theme.icon.primary.color,
+                isActive: isSelected,
+                neutralColor: theme.icon.neutral.color,
+                tileColor: theme.card.fill.color
             )
         } else {
-            Image(nsImage: SearchIconCache.shared.icon(for: result))
+            Image(nsImage: loadedIcon ?? NSImage(systemSymbolName: result.kind == .application ? "app" : "doc", accessibilityDescription: nil) ?? NSImage())
                 .resizable()
                 .scaledToFit()
                 .frame(width: 34, height: 34)
+                .task(id: result.iconCacheKey) {
+                    loadedIcon = nil
+                    guard !result.path.isEmpty else { return }
+                    let image = await SearchIconCache.shared.icon(for: result)
+                    guard !Task.isCancelled else { return }
+                    loadedIcon = image
+                }
         }
     }
 

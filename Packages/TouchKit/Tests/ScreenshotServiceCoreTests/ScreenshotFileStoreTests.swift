@@ -255,7 +255,7 @@ struct ScreenshotFileStoreTests {
 
 private struct FailingEncoder: ScreenshotImageEncoding, @unchecked Sendable {
     let error: any Error
-    func encode(_ image: CGImage, options: ScreenshotOutputOptions) throws -> Data { throw error }
+    func encode(_ image: CGImage, options: ScreenshotOutputOptions, scaleFactor: Double) throws -> Data { throw error }
 }
 
 private final class AtomicOperationRecorder: @unchecked Sendable {

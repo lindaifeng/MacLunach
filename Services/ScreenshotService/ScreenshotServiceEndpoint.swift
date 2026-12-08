@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import ScreenshotFeature
 import ScreenshotServiceCore
 import ScreenshotServiceProtocol
@@ -8,6 +9,13 @@ final class ScreenshotServiceEndpoint: NSObject, ScreenshotXPCProtocol, @uncheck
         let reply: (Data) -> Void
         init(_ reply: @escaping (Data) -> Void) { self.reply = reply }
     }
+
+    private static let continuousSessions: ContinuousCaptureSessions = {
+        let support = Result { try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true) }
+        let root = ScreenshotServiceStorageRoot(applicationSupport: support, temporaryDirectory: FileManager.default.temporaryDirectory).url
+        return ContinuousCaptureSessions(fileStore: ScreenshotFileStore(rootURL: root))
+    }()
+    private var captureWatchdogs: [UUID: Task<Void, Never>] = [:]
 
     private let lock = NSLock()
     private let engine: ScreenCaptureEngine
@@ -56,15 +64,22 @@ final class ScreenshotServiceEndpoint: NSObject, ScreenshotXPCProtocol, @uncheck
             artifactFileController: ScreenshotArtifactFileController(rootURL: root),
             annotationFileStore: annotationFileStore
         )
-        if let retentionController {
-            Task {
-                do {
-                    _ = try await retentionController.purgeExpiredTrash(
-                        retentionHours: ScreenshotHistoryConfiguration().trashRetentionHours
-                    )
-                } catch {
-                    NSLog("ScreenshotService startup trash cleanup failed: %@", String(describing: error))
-                }
+        Task {
+            await annotationFileStore.purgeStaleFrozenImages(maxAge: 0)
+            guard let retentionController else { return }
+            do {
+                _ = try await retentionController.purgeExpiredTrash(
+                    retentionHours: ScreenshotHistoryConfiguration().trashRetentionHours
+                )
+            } catch {
+                NSLog("ScreenshotService startup trash cleanup failed: %@", String(describing: error))
+            }
+            do {
+                // 上次运行遗留在磁盘上的临时产物（关闭历史且不保留文件的截图、
+                // 无历史记录的回收区目录）在服务启动时统一回收。
+                _ = try await retentionController.sweepExpiredTransients()
+            } catch {
+                NSLog("ScreenshotService startup transient cleanup failed: %@", String(describing: error))
             }
         }
     }
@@ -99,6 +114,9 @@ final class ScreenshotServiceEndpoint: NSObject, ScreenshotXPCProtocol, @uncheck
 
         let isAsynchronousAction = (
             request.action.name == "capture"
+                || request.action.name == "beginContinuous"
+                || request.action.name == "nextContinuous"
+                || request.action.name == "endContinuous"
                 || request.action.name == "sampleColor"
                 || request.action.name == "recognize"
                 || request.action.name == "exportArtifact"
@@ -109,6 +127,8 @@ final class ScreenshotServiceEndpoint: NSObject, ScreenshotXPCProtocol, @uncheck
                 || request.action.name == "exportAnnotationDocument"
         ) && request.action.payload != nil
             || request.action.name == ScreenshotServiceAction.availableContent.name
+            || request.action.name == ScreenshotServiceAction.freezeContent.name
+            || request.action.name == ScreenshotServiceAction.recentArtifacts.name
         guard request.protocolVersion == ScreenshotServiceProtocolVersion.current,
               isAsynchronousAction else {
             _ = lock.withLock { activeRequestIDs.insert(request.id) }
@@ -127,7 +147,9 @@ final class ScreenshotServiceEndpoint: NSObject, ScreenshotXPCProtocol, @uncheck
         let task = Task { [weak self] in
             guard let self else { return }
             let response: ScreenshotServiceResponse
-            if request.action.name == "capture" {
+            if ["beginContinuous", "nextContinuous", "endContinuous"].contains(request.action.name) {
+                response = await processContinuous(request)
+            } else if request.action.name == "capture" {
                 response = await processCapture(request)
             } else if request.action.name == "sampleColor" {
                 response = await processColorSample(request)
@@ -151,6 +173,22 @@ final class ScreenshotServiceEndpoint: NSObject, ScreenshotXPCProtocol, @uncheck
             finishCapture(request.id)
             replyBox.reply(encode(response))
         }
+        if request.action.name == "beginContinuous" || request.action.name == "nextContinuous" {
+            let limit: Duration = request.action.name == "beginContinuous" ? .seconds(12) : .seconds(3)
+            let watchdog = Task { [weak self] in
+                do { try await Task.sleep(for: limit) } catch { return }
+                guard let self, lock.withLock({ activeRequestIDs.contains(request.id) }) else { return }
+                // 系统捕获无法协作取消时，退出隔离服务让 launchd 重建，主应用不等待挂起任务。
+                NSLog("连续截图服务捕获未返回，正在隔离重启")
+                Darwin._exit(75)
+            }
+            let keep = lock.withLock { () -> Bool in
+                guard activeRequestIDs.contains(request.id) else { return false }
+                captureWatchdogs[request.id] = watchdog
+                return true
+            }
+            if !keep { watchdog.cancel() }
+        }
         let shouldKeepTask = lock.withLock { () -> Bool in
             guard activeRequestIDs.contains(request.id) else {
                 pendingCancellationRequestIDs.remove(request.id)
@@ -163,6 +201,34 @@ final class ScreenshotServiceEndpoint: NSObject, ScreenshotXPCProtocol, @uncheck
             return true
         }
         if !shouldKeepTask { task.cancel() }
+    }
+
+    private func processContinuous(_ request: ScreenshotServiceRequest) async -> ScreenshotServiceResponse {
+        do {
+            guard let data = request.action.payload else { throw ScreenshotFeatureError.targetUnavailable }
+            let payload: ScreenshotServiceResponsePayload
+            switch request.action.name {
+            case "beginContinuous":
+                let input = try JSONDecoder().decode(ScreenshotContinuousCaptureRequest.self, from: data)
+                let descriptor = try await Self.continuousSessions.begin(input)
+                payload = .continuousSession(try JSONEncoder().encode(descriptor))
+            case "nextContinuous":
+                let id = try JSONDecoder().decode(UUID.self, from: data)
+                let frame = try await Self.continuousSessions.next(id: id)
+                payload = .continuousFrame(try JSONEncoder().encode(frame))
+            default:
+                let id = try JSONDecoder().decode(UUID.self, from: data)
+                await Self.continuousSessions.end(id: id)
+                payload = .continuousEnded
+            }
+            return .init(requestID: request.id, payload: payload)
+        } catch is CancellationError {
+            return .init(requestID: request.id, payload: .failure(.cancelled))
+        } catch let error as ScreenshotFeatureError {
+            return .init(requestID: request.id, payload: .failure(map(error)))
+        } catch {
+            return .init(requestID: request.id, payload: .failure(.internalFailure(String(describing: error))))
+        }
     }
 
     private func processColorSample(
@@ -282,8 +348,9 @@ final class ScreenshotServiceEndpoint: NSObject, ScreenshotXPCProtocol, @uncheck
                 from: payload
             )
             // 滚动截图的 PNG 已由主进程写入同一插件根目录；历史服务负责校验
-            // 相对路径、写入 SQLite 和执行保留策略。历史关闭时不触碰用户文件。
-            if request.history.isEnabled, let retentionController {
+            // 相对路径、写入 SQLite 和执行保留策略。关闭历史且不保留文件时，
+            // 产物会被登记为受 TTL 管理的临时文件，而不是永久留在磁盘上。
+            if let retentionController {
                 try await retentionController.recordCapture(
                     request.artifact,
                     configuration: request.history
@@ -313,13 +380,14 @@ final class ScreenshotServiceEndpoint: NSObject, ScreenshotXPCProtocol, @uncheck
                     payload: .failure(.malformedRequest("deleteArtifact action is missing its payload"))
                 )
             }
-            guard let retentionController else {
-                return .init(
-                    requestID: serviceRequest.id,
-                    payload: .failure(.storageFailed("截图回收区不可用"))
-                )
-            }
             let request = try JSONDecoder().decode(ScreenshotArtifactDeletionRequest.self, from: payload)
+            if request.artifact.relativePath.hasPrefix("Frozen/") {
+                try await annotationFileStore.discardFrozenImages([request.artifact])
+                return .init(requestID: serviceRequest.id, payload: .artifactDeleted)
+            }
+            guard let retentionController else {
+                return .init(requestID: serviceRequest.id, payload: .failure(.storageFailed("截图回收区不可用")))
+            }
             try await retentionController.discard(request.artifact)
             return .init(requestID: serviceRequest.id, payload: .artifactDeleted)
         } catch is CancellationError {
@@ -460,7 +528,7 @@ final class ScreenshotServiceEndpoint: NSObject, ScreenshotXPCProtocol, @uncheck
             }
             let request = try JSONDecoder().decode(ScreenshotCaptureRequest.self, from: payload)
             let artifact = try await engine.capture(request)
-            await recordHistoryIfEnabled(artifact, configuration: request.history)
+            await recordHistory(artifact, configuration: request.history)
             let artifactData = try JSONEncoder().encode(artifact)
             return .init(requestID: serviceRequest.id, payload: .capture(artifactData))
         } catch is CancellationError {
@@ -475,13 +543,13 @@ final class ScreenshotServiceEndpoint: NSObject, ScreenshotXPCProtocol, @uncheck
         }
     }
 
-    private func recordHistoryIfEnabled(
+    private func recordHistory(
         _ artifact: ScreenshotArtifact,
         configuration: ScreenshotHistoryConfiguration
     ) async {
-        // 禁用历史时不能在 XPC 响应前删除捕获文件，否则主进程尚未来得及复制或钉图。
-        // keepsFilesWhenDisabled == false 留待客户端完成确认或临时文件 TTL 链路处理。
-        guard configuration.isEnabled, let retentionController else { return }
+        // 关闭历史时不能在 XPC 响应前删除捕获文件，否则主进程尚未来得及复制、标注或钉图。
+        // 统一交给保留控制器：开启历史则入库，关闭且不保留文件则登记为受 TTL 管理的临时产物。
+        guard let retentionController else { return }
         do {
             try await retentionController.recordCapture(
                 artifact,
@@ -498,7 +566,21 @@ final class ScreenshotServiceEndpoint: NSObject, ScreenshotXPCProtocol, @uncheck
     ) async -> ScreenshotServiceResponse {
         do {
             try Task.checkCancellation()
-            let content = try await engine.availableSelectionContent()
+            if serviceRequest.action.name == ScreenshotServiceAction.recentArtifacts.name {
+                guard let retentionController else { throw ScreenshotFeatureError.storageFailed(message: "截图历史不可用") }
+                let artifacts = try await retentionController.recentArtifacts()
+                return .init(requestID: serviceRequest.id, payload: .recentArtifacts(try JSONEncoder().encode(artifacts)))
+            }
+            let content: ScreenshotSelectionContent
+            if serviceRequest.action.name == ScreenshotServiceAction.freezeContent.name {
+                content = try await engine.freezeSelectionContent()
+                if Task.isCancelled {
+                    try? await annotationFileStore.discardFrozenImages(content.frozenArtifacts)
+                    throw CancellationError()
+                }
+            } else {
+                content = try await engine.availableSelectionContent()
+            }
             let contentData = try JSONEncoder().encode(content)
             return .init(
                 requestID: serviceRequest.id,
@@ -517,6 +599,8 @@ final class ScreenshotServiceEndpoint: NSObject, ScreenshotXPCProtocol, @uncheck
     }
 
     private func finishCapture(_ requestID: UUID) {
+        let watchdog = lock.withLock { captureWatchdogs.removeValue(forKey: requestID) }
+        watchdog?.cancel()
         lock.withLock {
             activeRequestIDs.remove(requestID)
             captureTasks.removeValue(forKey: requestID)

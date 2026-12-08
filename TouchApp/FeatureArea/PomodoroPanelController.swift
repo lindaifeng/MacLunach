@@ -16,10 +16,14 @@ private var featurePanelDismissalTasks: [ObjectIdentifier: FeaturePanelDismissal
 protocol FeaturePanelSessionController: AnyObject {
     var sessionWindow: NSWindow { get }
     var remainsVisibleWhenApplicationIsInactive: Bool { get }
+    /// 一次性工作区在切换到外部应用后不保留无意义的后台会话；需要持续状态的
+    /// 面板（例如番茄钟、剪贴板）仍沿用隐藏后可恢复的行为。
+    var closesWhenApplicationIsInactive: Bool { get }
 }
 
 extension FeaturePanelSessionController {
     var remainsVisibleWhenApplicationIsInactive: Bool { false }
+    var closesWhenApplicationIsInactive: Bool { false }
 }
 
 @MainActor
@@ -30,10 +34,47 @@ func cancelFeaturePanelDismissal(_ panel: NSWindow) {
 @MainActor
 func activateApplicationForFeaturePanel() {
     NSApp.unhide(nil)
-    // Request activation through both running-application and AppKit paths.
-    // Either call alone can leave a timer-completion window background-active.
+    // Request activation through standard macOS 14+ cooperative activation,
+    // running-application, and legacy AppKit paths so background hotkeys wake reliably.
+    NSApp.activate()
     _ = NSRunningApplication.current.activate(options: [])
     NSApp.activate(ignoringOtherApps: true)
+}
+
+@MainActor
+enum FeaturePanelPresentationSequence {
+    static func perform(
+        orderFront: () -> Void,
+        activateApplication: () -> Void,
+        makeKeyAndOrderFront: () -> Void
+    ) {
+        orderFront()
+        activateApplication()
+        makeKeyAndOrderFront()
+    }
+}
+
+/// 后台快捷键触发功能时，必须先让目标窗口进入 WindowServer 的可见层级，
+/// 再激活应用。反过来执行会让 macOS 在目标窗口尚未出现的间隙恢复启动器，
+/// 形成一次肉眼可见的闪烁。
+/// 后台快捷键唤起功能面板时，是否必须先把应用拉回可见层级。
+/// 只判断 isActive 不够：应用被 NSApp.hide 隐藏后，即使 orderFrontRegardless
+/// 窗口也不会被绘制，用户观感就是「按了快捷键半天没反应」；
+/// 直到点击 Dock 图标激活应用，已经排在前面的遮罩才显示出来。
+@MainActor
+enum CapturePresentationPolicy {
+    static func needsActivation(isApplicationActive: Bool, isApplicationHidden: Bool) -> Bool {
+        !isApplicationActive || isApplicationHidden
+    }
+}
+
+@MainActor
+func presentFeaturePanelWindow(_ panel: NSWindow) {
+    FeaturePanelPresentationSequence.perform(
+        orderFront: { panel.orderFrontRegardless() },
+        activateApplication: { activateApplicationForFeaturePanel() },
+        makeKeyAndOrderFront: { panel.makeKeyAndOrderFront(nil) }
+    )
 }
 
 @MainActor
@@ -57,7 +98,7 @@ func dismissFeaturePanelAfterResigningKey(
         // 给输入法候选窗、字段编辑器和系统 sheet 一个恢复 keyWindow 的短暂窗口。
         try? await Task.sleep(for: .milliseconds(120))
         guard !Task.isCancelled else { return }
-        guard let panel, panel.isVisible, !panel.isKeyWindow else { return }
+        guard let panel, panel.isVisible, !panel.isKeyWindow, !panel.isMiniaturized else { return }
         guard panel.attachedSheet == nil else { return }
         // 输入法候选窗等瞬时系统窗口会让 keyWindow 短暂为空，但用户仍在当前功能窗口内编辑。
         // 功能区允许多个窗口同时存在；在一念内部切换窗口只改变层级，不能把旧窗口
@@ -100,7 +141,7 @@ final class PomodoroPanelController: NSObject, NSWindowDelegate, FeaturePanelSes
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isFloatingPanel = false
-        panel.level = .floating
+        panel.level = .normal
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.fullScreenPrimary]
@@ -120,7 +161,12 @@ final class PomodoroPanelController: NSObject, NSWindowDelegate, FeaturePanelSes
             name: NSWorkspace.didWakeNotification,
             object: nil
         )
-        installWindowTopDragRegion(in: panel)
+        installWindowTopDragRegion(
+            in: panel,
+            height: 28,
+            leadingInset: 132,
+            trailingInset: 120
+        )
     }
 
     var sessionWindow: NSWindow { panel }
@@ -145,12 +191,8 @@ final class PomodoroPanelController: NSObject, NSWindowDelegate, FeaturePanelSes
     func show(request: FocusSessionRequest? = nil) {
         cancelFeaturePanelDismissal(panel)
         if let request { model.prepare(request) }
-        panel.center()
-        // 必须先让窗口进入可见层级再激活应用。没有可见窗口时，macOS
-        // 可能忽略后台进程发起的激活请求，导致计时完成后仍停留在后台。
-        panel.orderFrontRegardless()
-        activateApplicationForFeaturePanel()
-        panel.makeKeyAndOrderFront(nil)
+        TouchScreenPlacement.center(panel)
+        presentFeaturePanelWindow(panel)
         if request != nil { model.startOrResume() }
     }
 
@@ -219,7 +261,7 @@ final class PomodoroPanelController: NSObject, NSWindowDelegate, FeaturePanelSes
     private func applyPinnedState(_ isPinned: Bool) {
         model.isPinned = isPinned
         panel.isFloatingPanel = isPinned
-        panel.level = isPinned ? .statusBar : .floating
+        panel.level = isPinned ? .statusBar : .normal
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = isPinned
             ? [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -365,7 +407,15 @@ final class PomodoroPanelModel: ObservableObject {
     func scrub(toElapsedProgress elapsedProgress: Double) {
         stopCompletionAlert()
         let normalizedProgress = min(max(elapsedProgress, 0), 1)
-        remainingSeconds = Int((Double(totalSeconds) * (1 - normalizedProgress)).rounded())
+        let newRemaining = Int((Double(totalSeconds) * (1 - normalizedProgress)).rounded())
+        remainingSeconds = newRemaining
+        if state == .running {
+            if newRemaining <= 0 {
+                completeCurrentPhase()
+            } else {
+                countdownDeadline = nowProvider().addingTimeInterval(TimeInterval(newRemaining))
+            }
+        }
     }
 
     func selectPhase(_ newPhase: Phase) {
@@ -633,17 +683,12 @@ private struct PomodoroPanelView: View {
             }
         }
         .frame(minWidth: 560, minHeight: 680)
-        .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous))
+        .preferredColorScheme(theme.preferredColorScheme)
         .overlay {
-            RoundedRectangle(cornerRadius: 30, style: .continuous)
-                .stroke(theme.panel.edgeBorder.color, lineWidth: 1)
+            RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous)
+                .stroke(theme.panel.edgeBorder.color, lineWidth: 0.5)
         }
-        .shadow(
-            color: theme.panel.shadow.color.color,
-            radius: theme.panel.shadow.radius,
-            x: theme.panel.shadow.x,
-            y: theme.panel.shadow.y
-        )
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: activePicker != nil)
         .ignoresSafeArea(.container, edges: .top)
     }
@@ -662,6 +707,8 @@ private struct PomodoroPanelView: View {
             header
             heroHeading
                 .padding(.top, 2)
+            phaseSelector
+                .padding(.top, 10)
             taskPill
                 .padding(.top, 10)
             timerStage
@@ -693,6 +740,8 @@ private struct PomodoroPanelView: View {
             HStack(alignment: .center, spacing: columnSpacing) {
                 VStack(spacing: 0) {
                     heroHeading
+                    phaseSelector
+                        .padding(.top, 12)
                     taskPill
                         .padding(.top, 14)
                     timerStage
@@ -717,20 +766,9 @@ private struct PomodoroPanelView: View {
         .padding(.bottom, 30)
     }
 
+    /// 原型取消了彩色光晕装饰，层次只靠材质与细边框建立。
     private var ambientGlow: some View {
-        ZStack {
-            Circle()
-                .fill(theme.interactiveAccent.color.opacity(0.09))
-                .frame(width: 400, height: 400)
-                .blur(radius: 84)
-                .offset(y: -32)
-            Circle()
-                .fill(theme.auxiliaryAccent.color.opacity(0.045))
-                .frame(width: 300, height: 300)
-                .blur(radius: 78)
-                .offset(x: 210, y: 160)
-        }
-        .allowsHitTesting(false)
+        Color.clear.allowsHitTesting(false)
     }
 
     private var header: some View {
@@ -741,10 +779,11 @@ private struct PomodoroPanelView: View {
 
             HStack(spacing: 0) {
                 sessionSummaryButton
+                    .padding(.leading, 56)
                     .overlay(alignment: .topLeading) {
                         if isShowingStatisticsSummary {
                             statisticsSummaryPopover
-                                .offset(y: 42)
+                                .offset(x: 56, y: 42)
                                 .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topLeading)))
                                 .zIndex(40)
                         }
@@ -810,14 +849,14 @@ private struct PomodoroPanelView: View {
     private var statisticsSummaryPopover: some View {
         VStack(alignment: .leading, spacing: 9) {
             Text("本次会话")
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(theme.text.primary.color)
             Label("完成 \(model.completedPomodoros) 个番茄", systemImage: "scope")
             Label("目标 \(model.targetPomodoros) 个番茄", systemImage: "flag.checkered")
             Label("专注 \(sessionDurationValue)", systemImage: "clock")
             Label("当前完成率 \(completionPercentage)%", systemImage: "target")
         }
-        .font(.system(size: 10, weight: .medium, design: .rounded))
+        .font(.system(size: 10, weight: .medium))
         .foregroundStyle(theme.text.secondary.color)
         .padding(13)
         .frame(width: 188, alignment: .leading)
@@ -835,26 +874,60 @@ private struct PomodoroPanelView: View {
     private var heroHeading: some View {
         VStack(spacing: 5) {
             Text(phaseTitle)
-                .font(.system(size: 30, weight: .bold, design: .rounded))
-                .tracking(2)
+                .font(.system(size: 24, weight: .semibold))
+                .tracking(1)
                 .foregroundStyle(theme.text.primary.color)
                 .accessibilityIdentifier("pomodoro.current-phase")
             Text(phaseSubtitle)
-                .font(.system(size: 12.5, weight: .medium, design: .rounded))
+                .font(.system(size: 12.5, weight: .medium))
                 .tracking(1)
                 .foregroundStyle(theme.text.secondary.color)
         }
+    }
+
+    /// 专注 / 短休息 / 长休息 三段式切换，选中段使用卡片选中色。
+    private var phaseSelector: some View {
+        HStack(spacing: 2) {
+            ForEach([PomodoroPanelModel.Phase.work, .shortBreak, .longBreak], id: \.rawValue) { item in
+                let isSelected = model.phase == item
+                Button {
+                    model.selectPhase(item)
+                } label: {
+                    Text(item.rawValue)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? theme.text.primary.color : theme.text.secondary.color)
+                        .padding(.horizontal, 16)
+                        .frame(height: 28)
+                        .background(
+                            isSelected ? theme.card.selectedFill.color : Color.clear,
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().stroke(
+                                isSelected ? theme.accent.color.opacity(0.4) : Color.clear,
+                                lineWidth: 1
+                            )
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("pomodoro.phase.\(item.rawValue)")
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(theme.shortcut.fill.color, in: Capsule())
     }
 
     private var taskPill: some View {
         HStack(spacing: 9) {
             Image(systemName: "doc.text")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(theme.interactiveAccent.color)
+                .foregroundStyle(theme.icon.neutral.color)
             Text("当前任务：\(model.title)")
                 .lineLimit(1)
         }
-        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+        .font(.system(size: 11.5, weight: .semibold))
         .foregroundStyle(theme.text.primary.color)
         .padding(.horizontal, 16)
         .frame(height: 32)
@@ -872,7 +945,7 @@ private struct PomodoroPanelView: View {
                 .offset(y: 14)
             timerDial
         }
-        .frame(height: 258)
+        .frame(height: 244)
     }
 
     private var waveform: some View {
@@ -882,7 +955,7 @@ private struct PomodoroPanelView: View {
             waveformCluster
         }
         .padding(.horizontal, 10)
-        .opacity(0.5)
+        .opacity(0)
         .allowsHitTesting(false)
     }
 
@@ -900,7 +973,7 @@ private struct PomodoroPanelView: View {
         ZStack {
             Circle()
                 .fill(theme.card.fill.color.opacity(0.72))
-                .shadow(color: theme.interactiveAccent.color.opacity(0.18), radius: 32, y: 13)
+                .shadow(color: theme.card.shadow.color.color, radius: 24, y: 10)
             Circle()
                 .stroke(theme.interactiveAccent.color.opacity(0.20), lineWidth: 9)
                 .padding(4)
@@ -925,14 +998,14 @@ private struct PomodoroPanelView: View {
                     .font(.system(size: 20, weight: .medium))
                     .foregroundStyle(theme.interactiveAccent.color.opacity(0.92))
                 Text(timeText)
-                    .font(.system(size: 55, weight: .ultraLight, design: .rounded))
+                    .font(.system(size: 55, weight: .ultraLight))
                     .monospacedDigit()
                     .foregroundStyle(theme.text.primary.color)
                     .accessibilityLabel("剩余时间")
                     .accessibilityValue(timeText)
                     .accessibilityIdentifier("pomodoro.remaining-time")
                 Text(helperText)
-                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(theme.text.secondary.color)
                 focusShieldControl
             }
@@ -950,8 +1023,8 @@ private struct PomodoroPanelView: View {
         if model.phase == .work {
             Button(action: openSystemFocusSettings) {
                 Label("打开系统专注模式", systemImage: "moon.fill")
-                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                    .foregroundStyle(theme.interactiveAccent.color)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(theme.text.secondary.color)
                     .padding(.horizontal, 12)
                     .frame(height: 29)
                     .background(theme.card.fill.color.opacity(0.86), in: Capsule())
@@ -962,7 +1035,7 @@ private struct PomodoroPanelView: View {
             .accessibilityIdentifier("pomodoro.open-focus-settings")
         } else {
             Label(shieldText, systemImage: "cup.and.saucer")
-                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(theme.text.secondary.color)
                 .padding(.horizontal, 12)
                 .frame(height: 29)
@@ -989,10 +1062,6 @@ private struct PomodoroPanelView: View {
 
     private var progressIndicator: some View {
         ZStack {
-            Circle()
-                .fill(theme.interactiveAccent.color.opacity(0.22))
-                .frame(width: 30, height: 30)
-                .blur(radius: 7)
             Circle()
                 .fill(theme.panel.highlight.color)
                 .frame(width: 18, height: 18)
@@ -1108,24 +1177,24 @@ private struct PomodoroPanelView: View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 5) {
                 Label(title, systemImage: symbol)
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                    .foregroundStyle(theme.interactiveAccent.color)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(theme.text.secondary.color)
                 HStack(spacing: 7) {
                     Text(value)
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(theme.text.primary.color)
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(theme.interactiveAccent.color.opacity(0.82))
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(theme.text.weak.color)
                         .rotationEffect(.degrees(isSelected ? 180 : 0))
                 }
             }
             .padding(.horizontal, 14)
             .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
             .contentShape(Rectangle())
-            .background(isSelected ? theme.interactiveAccent.color.opacity(0.11) : Color.clear, in: RoundedRectangle(cornerRadius: 13))
+            .background(isSelected ? theme.interactiveAccent.color.opacity(0.11) : Color.clear, in: RoundedRectangle(cornerRadius: 14))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(title)，\(value)")
@@ -1245,21 +1314,10 @@ private struct PomodoroPanelView: View {
             }
         } label: {
             Label(primaryActionTitle, systemImage: primaryActionSymbol)
-                .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                .font(.system(size: 14.5, weight: .semibold))
                 .foregroundStyle(Color.white)
                 .frame(maxWidth: .infinity, minHeight: 48)
-                .background(
-                    LinearGradient(
-                        colors: [
-                            theme.interactiveAccent.color,
-                            theme.interactiveAccent.color.opacity(0.76)
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    ),
-                    in: Capsule()
-                )
-                .shadow(color: theme.interactiveAccent.color.opacity(0.26), radius: 11, y: 6)
+                .background(theme.interactiveAccent.color, in: Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(primaryActionTitle)
@@ -1275,7 +1333,7 @@ private struct PomodoroPanelView: View {
     ) -> some View {
         Button(action: action) {
             Label(title, systemImage: symbol)
-                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(theme.interactiveAccent.color)
                 .frame(width: 120, height: 46)
                 .background(theme.interactiveAccent.color.opacity(0.10), in: Capsule())
@@ -1355,15 +1413,15 @@ private struct PomodoroPanelView: View {
     private var targetStatisticContent: some View {
         VStack(alignment: .leading, spacing: 5) {
             Label("目标番茄数", systemImage: "scope")
-                .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(theme.text.secondary.color)
             HStack(alignment: .lastTextBaseline, spacing: 4) {
                 Text("\(model.targetPomodoros)")
-                    .font(.system(size: 22, weight: .semibold, design: .rounded))
+                    .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(theme.text.primary.color)
                     .monospacedDigit()
                 Text("个")
-                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                    .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(theme.text.secondary.color)
             }
             HStack(spacing: 5) {
@@ -1372,7 +1430,7 @@ private struct PomodoroPanelView: View {
                 Text("修改")
                     .foregroundStyle(theme.interactiveAccent.color.opacity(0.92))
             }
-            .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+            .font(.system(size: 10.5, weight: .semibold))
             .lineLimit(1)
         }
         .padding(.horizontal, 18)
@@ -1383,7 +1441,7 @@ private struct PomodoroPanelView: View {
         VStack(spacing: 5) {
             HStack(spacing: 5) {
                 Text("目标番茄数")
-                    .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                    .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(theme.text.secondary.color)
                 Spacer(minLength: 2)
                 Button("完成") {
@@ -1392,7 +1450,7 @@ private struct PomodoroPanelView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(theme.interactiveAccent.color)
                 .accessibilityIdentifier("pomodoro.target-editor-done")
             }
@@ -1408,7 +1466,7 @@ private struct PomodoroPanelView: View {
                 }
 
                 Text("\(model.targetPomodoros)")
-                    .font(.system(size: 18, weight: .semibold, design: .rounded))
+                    .font(.system(size: 18, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(theme.text.primary.color)
                     .frame(minWidth: 28)
@@ -1469,21 +1527,21 @@ private struct PomodoroPanelView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Label(title, systemImage: symbol)
-                .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(theme.text.secondary.color)
             HStack(alignment: .lastTextBaseline, spacing: 4) {
                 Text(value)
-                    .font(.system(size: 22, weight: .semibold, design: .rounded))
+                    .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(theme.text.primary.color)
                     .monospacedDigit()
                 if !suffix.isEmpty {
                     Text(suffix)
-                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(theme.text.secondary.color)
                 }
             }
             Text(detail)
-                .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(theme.text.weak.color)
                 .lineLimit(1)
         }
@@ -1516,7 +1574,7 @@ private struct PomodoroPanelView: View {
                 )
                 .overlay(Circle().stroke(theme.interactiveAccent.color.opacity(isSelected ? 0 : 0.24), lineWidth: 1))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: reduceMotion))
         .disabled(!isEnabled)
         .opacity(isEnabled ? 1 : 0.5)
         .accessibilityLabel(label)
@@ -1533,15 +1591,15 @@ private struct PomodoroPanelView: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Text(title)
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .font(.system(size: 11, weight: .semibold))
                 Spacer(minLength: 6)
                 if let detail {
                     Text(detail)
-                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(isSelected ? theme.interactiveAccent.color : theme.text.weak.color)
                 }
                 Image(systemName: "checkmark")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: 10.5, weight: .bold))
                     .opacity(isSelected ? 1 : 0)
             }
             .foregroundStyle(isSelected ? theme.interactiveAccent.color : theme.text.primary.color)
@@ -1551,7 +1609,7 @@ private struct PomodoroPanelView: View {
                 isSelected
                     ? theme.interactiveAccent.color.opacity(0.12)
                     : (hoveredPickerOption == id ? theme.card.border.color.opacity(0.25) : Color.clear),
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
         }
         .buttonStyle(.plain)
@@ -1572,16 +1630,16 @@ private struct PomodoroPanelView: View {
             HStack(spacing: 8) {
                 if isPreviewing {
                     Image(systemName: "speaker.wave.2.fill")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .symbolEffect(.variableColor.iterative, isActive: true)
                 }
                 Text(sound.rawValue)
                 Spacer(minLength: 6)
                 Image(systemName: "checkmark")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: 10.5, weight: .bold))
                     .opacity(isSelected ? 1 : 0)
             }
-            .font(.system(size: 11, weight: .semibold, design: .rounded))
+            .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(isSelected ? theme.interactiveAccent.color : theme.text.primary.color)
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
@@ -1589,7 +1647,7 @@ private struct PomodoroPanelView: View {
                 isSelected
                     ? theme.interactiveAccent.color.opacity(0.12)
                     : (hoveredPickerOption == "sound-\(sound.id)" ? theme.card.border.color.opacity(0.25) : Color.clear),
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
         }
         .buttonStyle(.plain)
@@ -1605,11 +1663,11 @@ private struct PomodoroPanelView: View {
         let isSelected = ![25, 45, 60].contains(model.selectedMinutes)
         return HStack(spacing: 6) {
             Image(systemName: "slider.horizontal.3")
-                .font(.system(size: 9, weight: .medium))
+                .font(.system(size: 10.5, weight: .medium))
                 .accessibilityHidden(true)
             TextField("自定义", text: $customMinutes)
                 .textFieldStyle(.plain)
-                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                .font(.system(size: 10.5, weight: .semibold))
                 .frame(minWidth: 42)
                 .frame(height: 24)
                 .onSubmit(applyCustomMinutes)
@@ -1621,11 +1679,11 @@ private struct PomodoroPanelView: View {
                 }
                 .accessibilityIdentifier("pomodoro.custom-minutes")
             Text("分钟")
-                .font(.system(size: 9, weight: .medium, design: .rounded))
+                .font(.system(size: 10.5, weight: .medium))
                 .accessibilityHidden(true)
             Button(action: applyCustomMinutes) {
                 Image(systemName: "checkmark")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 10.5, weight: .bold))
                     .frame(width: 22, height: 22)
                     .background(
                         theme.interactiveAccent.color.opacity(isSelected ? 0.20 : 0.12),
@@ -1640,7 +1698,7 @@ private struct PomodoroPanelView: View {
         .padding(.leading, 10)
         .padding(.trailing, 5)
         .frame(maxWidth: .infinity, minHeight: 32)
-        .background(isSelected ? theme.interactiveAccent.color.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 9))
+        .background(isSelected ? theme.interactiveAccent.color.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .contain)
     }
 

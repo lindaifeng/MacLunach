@@ -213,7 +213,7 @@ public struct ScreenshotFeatureConfiguration: Codable, Equatable, Sendable {
         namingTemplate: String = "一念-{date}-{time}",
         output: ScreenshotOutputOptions = .init(),
         afterCaptureAction: ScreenshotAfterCaptureAction = .copyAndShowThumbnail,
-        showsFloatingThumbnail: Bool = true,
+        showsFloatingThumbnail: Bool = false,
         thumbnailTimeout: ScreenshotThumbnailTimeout = .seconds(5),
         history: ScreenshotHistoryConfiguration = .init(),
         annotation: ScreenshotAnnotationDefaults = .init(),
@@ -268,6 +268,32 @@ public struct ScreenshotFeatureConfiguration: Codable, Equatable, Sendable {
         copiesToClipboard = try values.decodeIfPresent(Bool.self, forKey: .copiesToClipboard)
             ?? defaults.copiesToClipboard
         showsPinAction = try values.decodeIfPresent(Bool.self, forKey: .showsPinAction) ?? defaults.showsPinAction
+    }
+}
+
+extension ScreenshotFeatureConfiguration {
+    /// 只生成文件名；模板不能把导出移到用户选择目录之外。
+    public func suggestedFileName(fileExtension: String, at date: Date = .now, timeZone: TimeZone = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        let day = formatter.string(from: date)
+        formatter.dateFormat = "HH-mm-ss"
+        let time = formatter.string(from: date)
+        let invalid = CharacterSet.controlCharacters.union(.newlines).union(CharacterSet(charactersIn: "/:\\"))
+        func sanitized(_ template: String) -> String {
+            let expanded = template.replacingOccurrences(of: "{date}", with: day)
+                .replacingOccurrences(of: "{time}", with: time)
+            return expanded.components(separatedBy: invalid).joined(separator: "-")
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".-")))
+        }
+        var name = sanitized(namingTemplate)
+        if name.isEmpty { name = "一念-\(day)-\(time)" }
+        // 给扩展名和碰撞后缀留出余量，避免超过常见文件系统单组件字节上限。
+        while name.utf8.count > 180 { name.removeLast() }
+        let suffix = fileExtension.lowercased().filter { $0.isASCII && $0.isLetter || $0.isNumber && $0.isASCII }
+        return suffix.isEmpty ? name : "\(name).\(suffix)"
     }
 }
 

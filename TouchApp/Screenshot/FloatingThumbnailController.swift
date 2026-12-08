@@ -22,7 +22,7 @@ struct ScreenshotPostCapturePolicy: Equatable {
     init(configuration: ScreenshotFeatureConfiguration) {
         switch configuration.afterCaptureAction {
         case .copyAndShowThumbnail:
-            copiesToClipboard = true
+            copiesToClipboard = configuration.copiesToClipboard
             showsThumbnail = configuration.showsFloatingThumbnail
             beginsAnnotation = false
             savesToConfiguredLocation = false
@@ -32,7 +32,7 @@ struct ScreenshotPostCapturePolicy: Equatable {
             beginsAnnotation = false
             savesToConfiguredLocation = true
         case .copyAndSave:
-            copiesToClipboard = true
+            copiesToClipboard = configuration.copiesToClipboard
             showsThumbnail = false
             beginsAnnotation = false
             savesToConfiguredLocation = true
@@ -176,12 +176,17 @@ struct FloatingThumbnailActions {
 
 @MainActor
 protocol ScreenshotFloatingThumbnailPresenting: AnyObject {
+    var hasVisibleThumbnails: Bool { get }
     func present(
         artifact: ScreenshotArtifact,
         timeout: ScreenshotThumbnailTimeout,
         actions: FloatingThumbnailActions
     )
     func dismissAll()
+}
+
+extension ScreenshotFloatingThumbnailPresenting {
+    var hasVisibleThumbnails: Bool { false }
 }
 
 @MainActor
@@ -191,6 +196,10 @@ final class FloatingThumbnailController: ScreenshotFloatingThumbnailPresenting {
     private let pathsProvider: PathsProvider
     private var windows: [UUID: FloatingThumbnailWindowController] = [:]
     private var dismissalTasks: [UUID: Task<Void, Never>] = [:]
+
+    var hasVisibleThumbnails: Bool {
+        windows.values.contains { $0.window?.isVisible == true }
+    }
 
     init(pathsProvider: @escaping PathsProvider = { try ScreenshotFeaturePaths.applicationSupport() }) {
         self.pathsProvider = pathsProvider
@@ -226,6 +235,11 @@ final class FloatingThumbnailController: ScreenshotFloatingThumbnailPresenting {
                 actions: actions,
                 onClose: { [weak self] id in self?.remove(id: id) }
             )
+            controller.onSuspensionChanged = { [weak self] suspended in
+                guard let self else { return }
+                if suspended { dismissalTasks.removeValue(forKey: artifact.id)?.cancel() }
+                else { scheduleDismissal(of: artifact.id, timeout: timeout) }
+            }
             windows[artifact.id] = controller
             repositionWindows()
             controller.showWindow(nil)
@@ -247,7 +261,7 @@ final class FloatingThumbnailController: ScreenshotFloatingThumbnailPresenting {
 
     private func scheduleDismissal(of id: UUID, timeout: ScreenshotThumbnailTimeout) {
         dismissalTasks[id]?.cancel()
-        guard let delay = timeout.floatingThumbnailDelay else { return }
+        guard windows[id]?.isSuspended != true, let delay = timeout.floatingThumbnailDelay else { return }
         if delay == 0 {
             windows[id]?.close()
             return
@@ -299,6 +313,8 @@ final class FloatingThumbnailController: ScreenshotFloatingThumbnailPresenting {
 private final class FloatingThumbnailWindowController: NSWindowController, NSWindowDelegate {
     let artifact: ScreenshotArtifact
     let artifactPointSize: CGSize
+    var onSuspensionChanged: ((Bool) -> Void)?
+    var isSuspended: Bool { thumbnailView.isSuspended }
     private let thumbnailView: FloatingThumbnailView
     private let onClose: (UUID) -> Void
 
@@ -332,12 +348,20 @@ private final class FloatingThumbnailWindowController: NSWindowController, NSWin
         panel.isOpaque = false
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = false
         panel.becomesKeyOnlyIfNeeded = true
         panel.setAccessibilityLabel("截图缩略图")
         panel.setAccessibilityIdentifier("screenshot.floating-thumbnail")
         super.init(window: panel)
         panel.delegate = self
         thumbnailView.onRequestClose = { [weak panel] in panel?.close() }
+        thumbnailView.onSuspensionChanged = { [weak self, weak panel] suspended in
+            if self?.thumbnailView.hasFeedback == true, let panel,
+               panel.frame.width < 280 || panel.frame.height < 150 {
+                panel.setContentSize(CGSize(width: 280, height: 150))
+            }
+            self?.onSuspensionChanged?(suspended)
+        }
     }
 
     required init?(coder: NSCoder) { nil }

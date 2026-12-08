@@ -44,7 +44,7 @@ public struct FileActionServiceMoveExecutor: Sendable {
         let sources = Array(Set(sourceURLs.map(\.standardizedFileURL))).sorted { $0.path < $1.path }
         for source in sources {
             guard source.isFileURL,
-                  FileManager.default.fileExists(atPath: source.path) else {
+                  Self.itemExistsWithoutFollowingSymlinks(at: source) else {
                 return .failure(.malformedRequest("移动来源不存在或不是本地文件"))
             }
             guard canMove(source: source, into: destination) else {
@@ -52,10 +52,22 @@ public struct FileActionServiceMoveExecutor: Sendable {
             }
         }
 
-        let conflicts = sources.compactMap { source -> FileActionServiceMoveConflict? in
+        var seenDestinationNames: [String: URL] = [:]
+        var conflicts: [FileActionServiceMoveConflict] = []
+        for source in sources {
             let proposedDestination = destination.appendingPathComponent(source.lastPathComponent)
-            guard FileManager.default.fileExists(atPath: proposedDestination.path) else { return nil }
-            return .init(sourceURL: source, destinationURL: proposedDestination)
+            if Self.isSameFilesystemEntry(source, proposedDestination) {
+                continue
+            }
+            let normalizedName = source.lastPathComponent.lowercased()
+            if seenDestinationNames[normalizedName] != nil {
+                conflicts.append(.init(sourceURL: source, destinationURL: proposedDestination))
+                continue
+            }
+            seenDestinationNames[normalizedName] = source
+            if Self.itemExistsWithoutFollowingSymlinks(at: proposedDestination) {
+                conflicts.append(.init(sourceURL: source, destinationURL: proposedDestination))
+            }
         }
         if !conflicts.isEmpty, conflictPolicy == .prompt || conflictPolicy == .cancel {
             return .success(.init(move: .init(conflicts: conflicts)))
@@ -70,7 +82,11 @@ public struct FileActionServiceMoveExecutor: Sendable {
                 break
             }
             let proposedDestination = destination.appendingPathComponent(source.lastPathComponent)
-            if FileManager.default.fileExists(atPath: proposedDestination.path) {
+            if Self.isSameFilesystemEntry(source, proposedDestination) {
+                movedItems.append(.init(sourceURL: source, destinationURL: source))
+                continue
+            }
+            if Self.itemExistsWithoutFollowingSymlinks(at: proposedDestination) {
                 switch conflictPolicy {
                 case .skip:
                     skippedSourceURLs.append(source)
@@ -126,17 +142,38 @@ public struct FileActionServiceMoveExecutor: Sendable {
     }
 
     private func canMove(source: URL, into destination: URL) -> Bool {
-        var isDirectory = ObjCBool(false)
-        guard FileManager.default.fileExists(atPath: source.path, isDirectory: &isDirectory) else {
+        var sourceStat = stat()
+        guard lstat(source.path, &sourceStat) == 0 else { return false }
+        let isSymlink = (sourceStat.st_mode & S_IFMT) == S_IFLNK
+        if isSymlink { return true }
+        let isDirectory = (sourceStat.st_mode & S_IFMT) == S_IFDIR
+        guard isDirectory else { return source != destination }
+
+        let resolvedSource = source.standardizedFileURL.resolvingSymlinksInPath()
+        let resolvedDestination = destination.standardizedFileURL.resolvingSymlinksInPath()
+        if resolvedDestination == resolvedSource
+            || resolvedDestination.path.lowercased().hasPrefix(resolvedSource.path.lowercased() + "/") {
             return false
         }
-        guard isDirectory.boolValue else { return source != destination }
-        return destination != source && !destination.path.hasPrefix(source.path + "/")
+
+        var currentPath = resolvedDestination.path
+        while !currentPath.isEmpty {
+            var currentStat = stat()
+            if stat(currentPath, &currentStat) == 0,
+               currentStat.st_dev == sourceStat.st_dev,
+               currentStat.st_ino == sourceStat.st_ino {
+                return false
+            }
+            let parentPath = (currentPath as NSString).deletingLastPathComponent
+            if parentPath == currentPath || parentPath.isEmpty { break }
+            currentPath = parentPath
+        }
+        return true
     }
 
     private func destinationURL(for source: URL, in directory: URL, keepBoth: Bool) throws -> URL {
         let proposed = directory.appendingPathComponent(source.lastPathComponent)
-        guard keepBoth, FileManager.default.fileExists(atPath: proposed.path) else { return proposed }
+        guard keepBoth, Self.itemExistsWithoutFollowingSymlinks(at: proposed) else { return proposed }
 
         let fileExtension = source.pathExtension
         let baseName = source.deletingPathExtension().lastPathComponent
@@ -145,11 +182,42 @@ public struct FileActionServiceMoveExecutor: Sendable {
                 ? "\(baseName) \(index)"
                 : "\(baseName) \(index).\(fileExtension)"
             let candidate = directory.appendingPathComponent(name)
-            if !FileManager.default.fileExists(atPath: candidate.path) {
+            if !Self.itemExistsWithoutFollowingSymlinks(at: candidate) {
                 return candidate
             }
         }
         throw CocoaError(.fileWriteFileExists)
+    }
+
+    private static func itemExistsWithoutFollowingSymlinks(at url: URL) -> Bool {
+        var fileStat = stat()
+        return lstat(url.path, &fileStat) == 0
+    }
+
+    private static func isSameFilesystemEntry(_ lhs: URL, _ rhs: URL) -> Bool {
+        var leftStat = stat()
+        var rightStat = stat()
+        guard lstat(lhs.path, &leftStat) == 0,
+              lstat(rhs.path, &rightStat) == 0 else {
+            return false
+        }
+        return leftStat.st_dev == rightStat.st_dev && leftStat.st_ino == rightStat.st_ino
+    }
+
+    private struct SourceFileFingerprint {
+        let dev: dev_t
+        let ino: ino_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+
+        init?(url: URL) {
+            var s = stat()
+            guard lstat(url.path, &s) == 0 else { return nil }
+            dev = s.st_dev
+            ino = s.st_ino
+            mtimeSec = s.st_mtimespec.tv_sec
+            mtimeNsec = s.st_mtimespec.tv_nsec
+        }
     }
 
     private func move(
@@ -163,6 +231,7 @@ public struct FileActionServiceMoveExecutor: Sendable {
             return
         }
 
+        let initialFingerprint = SourceFileFingerprint(url: source)
         let temporaryDestination = destination
             .deletingLastPathComponent()
             .appendingPathComponent(
@@ -182,16 +251,24 @@ public struct FileActionServiceMoveExecutor: Sendable {
         try Self.synchronizeCopiedItem(at: temporaryDestination)
         try Self.throwIfCancelled(isCancelled)
 
-        guard !FileManager.default.fileExists(atPath: destination.path) else {
+        guard !Self.itemExistsWithoutFollowingSymlinks(at: destination) else {
             throw CocoaError(.fileWriteFileExists)
         }
         try Self.throwIfCancelled(isCancelled)
         try FileManager.default.moveItem(at: temporaryDestination, to: destination)
         published = true
 
-        // 发布完成后才允许删除来源。若删除失败，保留已验证的目标副本，避免二次数据损失。
-        try Self.throwIfCancelled(isCancelled)
-        try FileManager.default.removeItem(at: source)
+        // 目标副本已原子发布后不再因延迟到达的取消信号报错回退；
+        // 删除来源前复核来源文件未被并发替换或修改，防止误删用户新编辑的内容。
+        if let initialFingerprint, let currentFingerprint = SourceFileFingerprint(url: source) {
+            guard initialFingerprint.dev == currentFingerprint.dev,
+                  initialFingerprint.ino == currentFingerprint.ino,
+                  initialFingerprint.mtimeSec == currentFingerprint.mtimeSec,
+                  initialFingerprint.mtimeNsec == currentFingerprint.mtimeNsec else {
+                return
+            }
+        }
+        try? FileManager.default.removeItem(at: source)
     }
 
     private struct MoveCancelledError: Error {}
@@ -385,9 +462,17 @@ public struct FileActionServiceMoveExecutor: Sendable {
     }
 
     private static func synchronizeFile(at url: URL) throws {
-        let handle = try FileHandle(forWritingTo: url)
-        defer { try? handle.close() }
-        try handle.synchronize()
+        let descriptor = open(url.path, O_RDONLY)
+        guard descriptor >= 0 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        defer { close(descriptor) }
+        if fsync(descriptor) != 0 {
+            let code = errno
+            guard code == ENOTSUP || code == EINVAL else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
     }
 
     private static func synchronizeDirectory(at url: URL) throws {
@@ -396,8 +481,11 @@ public struct FileActionServiceMoveExecutor: Sendable {
             throw CocoaError(.fileWriteUnknown)
         }
         defer { close(descriptor) }
-        guard fsync(descriptor) == 0 else {
-            throw CocoaError(.fileWriteUnknown)
+        if fsync(descriptor) != 0 {
+            let code = errno
+            guard code == ENOTSUP || code == EINVAL else {
+                throw CocoaError(.fileWriteUnknown)
+            }
         }
     }
 }

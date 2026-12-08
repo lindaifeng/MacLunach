@@ -12,46 +12,17 @@ import UniformTypeIdentifiers
 ///
 /// ScreenCaptureKit 最终输出的是整数像素。如果选区边缘落在半个像素上，直接使用原始 point
 /// 尺寸会让捕获结果与钉图窗口相差一个像素，Window Server 随后只能对整张图做轻微缩放。
-enum ScreenshotPixelGeometry {
-    static func alignedLocalRect(
-        _ requestedRect: CGRect,
-        displayPointSize: CGSize,
-        displayPixelSize: CGSize,
-        scaleFactor: CGFloat
-    ) -> CGRect? {
-        guard requestedRect.width > 0,
-              requestedRect.height > 0,
-              displayPointSize.width > 0,
-              displayPointSize.height > 0,
-              displayPixelSize.width > 0,
-              displayPixelSize.height > 0,
-              scaleFactor > 0 else { return nil }
-
-        let clipped = requestedRect.standardized.intersection(
-            CGRect(origin: .zero, size: displayPointSize)
-        )
-        guard clipped.width > 0, clipped.height > 0 else { return nil }
-
-        let pixelMinX = max(0, floor(clipped.minX * scaleFactor))
-        let pixelMinY = max(0, floor(clipped.minY * scaleFactor))
-        let pixelMaxX = min(displayPixelSize.width, ceil(clipped.maxX * scaleFactor))
-        let pixelMaxY = min(displayPixelSize.height, ceil(clipped.maxY * scaleFactor))
-        guard pixelMaxX > pixelMinX, pixelMaxY > pixelMinY else { return nil }
-
-        return CGRect(
-            x: pixelMinX / scaleFactor,
-            y: pixelMinY / scaleFactor,
-            width: (pixelMaxX - pixelMinX) / scaleFactor,
-            height: (pixelMaxY - pixelMinY) / scaleFactor
-        )
-    }
-}
+typealias ScreenshotPixelGeometry = ScreenshotCapturePixelGeometry
 
 @MainActor
 final class ScreenshotEnvironment: ObservableObject {
     @Published private(set) var permissionState: ScreenshotPermissionState
+    /// 截图 XPC 服务是否处于熔断状态。熔断后下一次请求会自动做半开探测恢复，
+    /// 这里只负责把状态显示给用户，避免功能看似可用却静默失败。
+    @Published private(set) var isServiceIsolated = false
 
     let coordinator: ScreenshotCoordinator
+    private let client: ScreenshotClient
 
     init(
         defaults: UserDefaults = .standard,
@@ -64,12 +35,13 @@ final class ScreenshotEnvironment: ObservableObject {
         configurationProvider: ScreenshotCoordinator.ConfigurationProvider? = nil,
         client: ScreenshotClient = ScreenshotClient(),
         selectionFactory: @escaping ScreenshotCoordinator.SelectionFactory = {
-            SelectionOverlayController()
+            SelectionOverlayController(preferredDisplayID: $0)
         },
         translationRequestHandler: @escaping ScreenshotCoordinator.TranslationRequestHandler = { _ in },
         registerShortcuts: @escaping ScreenshotCoordinator.ShortcutAction = {},
         unregisterShortcuts: @escaping ScreenshotCoordinator.ShortcutAction = {}
     ) {
+        self.client = client
         let authorizer = authorization ?? SystemScreenRecordingAuthorizer(defaults: defaults)
         let captureService = captureService ?? XPCScreenCaptureService(client: client)
         let resolvedClipboardWriter = clipboardWriter ?? ScreenshotPasteboardWriter()
@@ -96,6 +68,9 @@ final class ScreenshotEnvironment: ObservableObject {
                 client: client,
                 historyConfigurationProvider: {
                     FeatureConfigurationStore(defaults: defaults).load().screenshot.history
+                },
+                configurationProvider: {
+                    FeatureConfigurationStore(defaults: defaults).load().screenshot
                 }
             ),
             selectionFactory: selectionFactory,
@@ -111,6 +86,11 @@ final class ScreenshotEnvironment: ObservableObject {
         permissionState = coordinator.permissionState
     }
 
+    /// 刷新截图服务的熔断状态显示。设置页出现时调用一次即可。
+    func refreshServiceState() async {
+        isServiceIsolated = await client.isIsolated
+    }
+
     func openSystemSettings() {
         coordinator.openSystemSettings()
     }
@@ -118,237 +98,52 @@ final class ScreenshotEnvironment: ObservableObject {
 
 // MARK: - 滚动截图与 GIF 录制
 
+private struct ContinuousPreviewImage: @unchecked Sendable { let image: CGImage }
+
 private final class CaptureExtensionFrameSampler: @unchecked Sendable {
     let pointFrame: CGRect
     let pixelScale: CGFloat
     let displays: [ScreenshotDisplayDescriptor]
-    private let filter: SCContentFilter
-    private let configuration: SCStreamConfiguration
+    private let id: UUID
+    private let client: ScreenshotClient
 
-    private init(
-        pointFrame: CGRect,
-        pixelScale: CGFloat,
-        displays: [ScreenshotDisplayDescriptor],
-        filter: SCContentFilter,
-        configuration: SCStreamConfiguration
-    ) {
-        self.pointFrame = pointFrame
-        self.pixelScale = pixelScale
-        self.displays = displays
-        self.filter = filter
-        self.configuration = configuration
+    private init(_ descriptor: ScreenshotContinuousSessionDescriptor, client: ScreenshotClient) {
+        pointFrame = CGRect(x: descriptor.pointFrame.x, y: descriptor.pointFrame.y, width: descriptor.pointFrame.width, height: descriptor.pointFrame.height)
+        pixelScale = descriptor.pixelScale
+        displays = descriptor.displays
+        id = descriptor.id
+        self.client = client
     }
 
-    static func make(
-        target: ScreenshotCaptureTarget,
-        windowShadow: ScreenshotWindowShadow
-    ) async throws -> CaptureExtensionFrameSampler {
-        guard CGPreflightScreenCaptureAccess() else {
-            throw ScreenshotFeatureError.permissionDenied
-        }
-        let content = try await SCShareableContent.excludingDesktopWindows(
-            false,
-            onScreenWindowsOnly: true
-        )
-        let displayFrames = content.displays.map(\.frame)
-        let virtualMinX = displayFrames.map(\.minX).min() ?? 0
-        let virtualMaxY = displayFrames.map(\.maxY).max() ?? 0
-        let ownApplications = content.applications.filter {
-            $0.bundleIdentifier == Bundle.main.bundleIdentifier
-        }
-        let configuration = SCStreamConfiguration()
-        configuration.showsCursor = false
-        configuration.capturesAudio = false
-
-        switch target {
-        case let .region(displayID, rect):
-            guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-                throw ScreenshotFeatureError.targetUnavailable
-            }
-            let normalizedDisplay = normalizedFrame(
-                display.frame,
-                virtualMinX: virtualMinX,
-                virtualMaxY: virtualMaxY
-            )
-            let requestedLocal = CGRect(
-                x: rect.x - normalizedDisplay.minX,
-                y: rect.y - normalizedDisplay.minY,
-                width: rect.width,
-                height: rect.height
-            )
-            let scale = max(1, CGFloat(CGDisplayPixelsWide(displayID)) / max(1, display.frame.width))
-            guard let local = ScreenshotPixelGeometry.alignedLocalRect(
-                requestedLocal,
-                displayPointSize: display.frame.size,
-                displayPixelSize: CGSize(
-                    width: CGFloat(CGDisplayPixelsWide(displayID)),
-                    height: CGFloat(CGDisplayPixelsHigh(displayID))
-                ),
-                scaleFactor: scale
-            ), local.width >= 2, local.height >= 2 else {
-                throw ScreenshotFeatureError.targetUnavailable
-            }
-            let filter = SCContentFilter(
-                display: display,
-                excludingApplications: ownApplications,
-                exceptingWindows: []
-            )
-            configuration.sourceRect = local
-            configuration.width = max(1, Int((local.width * scale).rounded()))
-            configuration.height = max(1, Int((local.height * scale).rounded()))
-            configuration.ignoreShadowsDisplay = true
-            return .init(
-                pointFrame: appKitFrame(local: local, displayID: displayID),
-                pixelScale: scale,
-                displays: [displayDescriptor(
-                    display,
-                    virtualMinX: virtualMinX,
-                    virtualMaxY: virtualMaxY,
-                    scale: scale
-                )],
-                filter: filter,
-                configuration: configuration
-            )
-
-        case let .display(displayID):
-            guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-                throw ScreenshotFeatureError.targetUnavailable
-            }
-            let filter = SCContentFilter(
-                display: display,
-                excludingApplications: ownApplications,
-                exceptingWindows: []
-            )
-            configuration.sourceRect = CGRect(origin: .zero, size: display.frame.size)
-            configuration.width = max(1, Int(CGDisplayPixelsWide(displayID)))
-            configuration.height = max(1, Int(CGDisplayPixelsHigh(displayID)))
-            configuration.ignoreShadowsDisplay = true
-            return .init(
-                pointFrame: appKitFrame(
-                    local: CGRect(origin: .zero, size: display.frame.size),
-                    displayID: displayID
-                ),
-                pixelScale: max(1, CGFloat(CGDisplayPixelsWide(displayID)) / max(1, display.frame.width)),
-                displays: [displayDescriptor(
-                    display,
-                    virtualMinX: virtualMinX,
-                    virtualMaxY: virtualMaxY,
-                    scale: max(1, CGFloat(CGDisplayPixelsWide(displayID)) / max(1, display.frame.width))
-                )],
-                filter: filter,
-                configuration: configuration
-            )
-
-        case let .window(windowID):
-            guard let window = content.windows.first(where: { $0.windowID == windowID && $0.isOnScreen }) else {
-                throw ScreenshotFeatureError.targetUnavailable
-            }
-            let filter = SCContentFilter(desktopIndependentWindow: window)
-            configuration.ignoreShadowsSingleWindow = windowShadow == .excluded
-            configuration.width = max(1, Int(ceil(filter.contentRect.width * CGFloat(filter.pointPixelScale))))
-            configuration.height = max(1, Int(ceil(filter.contentRect.height * CGFloat(filter.pointPixelScale))))
-            let normalizedWindow = normalizedFrame(
-                window.frame,
-                virtualMinX: virtualMinX,
-                virtualMaxY: virtualMaxY
-            )
-            let display = content.displays.first { $0.frame.intersects(window.frame) }
-            let pointFrame: CGRect
-            if let display {
-                let normalizedDisplay = normalizedFrame(
-                    display.frame,
-                    virtualMinX: virtualMinX,
-                    virtualMaxY: virtualMaxY
-                )
-                let local = CGRect(
-                    x: normalizedWindow.minX - normalizedDisplay.minX,
-                    y: normalizedWindow.minY - normalizedDisplay.minY,
-                    width: normalizedWindow.width,
-                    height: normalizedWindow.height
-                )
-                pointFrame = appKitFrame(local: local, displayID: display.displayID)
-            } else {
-                pointFrame = NSScreen.main?.visibleFrame ?? .zero
-            }
-            let scale = max(1, CGFloat(filter.pointPixelScale))
-            let displays = display.map {
-                [displayDescriptor(
-                    $0,
-                    virtualMinX: virtualMinX,
-                    virtualMaxY: virtualMaxY,
-                    scale: max(1, CGFloat(CGDisplayPixelsWide($0.displayID)) / max(1, $0.frame.width))
-                )]
-            } ?? []
-            return .init(
-                pointFrame: pointFrame,
-                pixelScale: scale,
-                displays: displays,
-                filter: filter,
-                configuration: configuration
-            )
-
-        case .interactive, .allDisplays:
-            throw ScreenshotFeatureError.targetUnavailable
-        }
+    static func make(target: ScreenshotCaptureTarget, windowShadow: ScreenshotWindowShadow,
+                     maximumPixelDimension: Int? = nil, client: ScreenshotClient) async throws -> CaptureExtensionFrameSampler {
+        let request = ScreenshotContinuousCaptureRequest(target: target, windowShadow: windowShadow, maximumPixelDimension: maximumPixelDimension)
+        let descriptor = try await client.beginContinuousCapture(request)
+        return .init(descriptor, client: client)
     }
 
     func capture() async throws -> CGImage {
         try Task.checkCancellation()
-        let image = try await SCScreenshotManager.captureImage(
-            contentFilter: filter,
-            configuration: configuration
-        )
-        try Task.checkCancellation()
-        return image
+        do {
+            let artifact = try await client.nextContinuousFrame(id: id)
+            let decoded = try await Task.detached(priority: .userInitiated) {
+                let paths = try ScreenshotFeaturePaths.applicationSupport()
+                let url = try paths.resolve(relativePath: artifact.relativePath)
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
+                    throw ScreenshotFeatureError.encodingFailed
+                }
+                return ContinuousPreviewImage(image: image)
+            }.value
+            try Task.checkCancellation()
+            return decoded.image
+        } catch {
+            if error as? ScreenshotFeatureError == .serviceTimedOut { await client.shutdown() }
+            throw error
+        }
     }
 
-    private static func normalizedFrame(
-        _ frame: CGRect,
-        virtualMinX: CGFloat,
-        virtualMaxY: CGFloat
-    ) -> CGRect {
-        CGRect(
-            x: frame.minX - virtualMinX,
-            y: virtualMaxY - frame.maxY,
-            width: frame.width,
-            height: frame.height
-        )
-    }
-
-    private static func appKitFrame(local: CGRect, displayID: CGDirectDisplayID) -> CGRect {
-        guard let screen = NSScreen.screens.first(where: {
-            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
-                == displayID
-        }) else { return local }
-        return CGRect(
-            x: screen.frame.minX + local.minX,
-            y: screen.frame.maxY - local.minY - local.height,
-            width: local.width,
-            height: local.height
-        )
-    }
-
-    private static func displayDescriptor(
-        _ display: SCDisplay,
-        virtualMinX: CGFloat,
-        virtualMaxY: CGFloat,
-        scale: CGFloat
-    ) -> ScreenshotDisplayDescriptor {
-        ScreenshotDisplayDescriptor(
-            id: display.displayID,
-            frame: .init(
-                x: display.frame.minX - virtualMinX,
-                y: virtualMaxY - display.frame.maxY,
-                width: display.frame.width,
-                height: display.frame.height
-            ),
-            pixelSize: .init(
-                width: Double(display.frame.width * scale),
-                height: Double(display.frame.height * scale)
-            ),
-            scaleFactor: Double(scale)
-        )
-    }
+    func close() async { try? await client.endContinuousCapture(id: id) }
 }
 
 private actor ScrollingCaptureProcessor {
@@ -383,154 +178,229 @@ private actor ScrollingCaptureProcessor {
     }
 }
 
+/// 无可用位置时返回 nil，不能以覆盖选区的角落作为回退。
+enum CaptureExtensionControlsPlacement {
+    struct Layout {
+        let frame: CGRect
+        let isCompact: Bool
+    }
+
+    static func origin(for target: CGRect, size: CGSize, visible: CGRect, margin: CGFloat = 12) -> CGPoint? {
+        let alignedY = min(max(target.midY - size.height / 2, visible.minY), visible.maxY - size.height)
+        let alignedX = min(max(target.midX - size.width / 2, visible.minX), visible.maxX - size.width)
+        let candidates = [
+            CGPoint(x: target.maxX + margin, y: alignedY),
+            CGPoint(x: target.minX - size.width - margin, y: alignedY),
+            CGPoint(x: alignedX, y: target.maxY + margin),
+            CGPoint(x: alignedX, y: target.minY - size.height - margin),
+            CGPoint(x: visible.maxX - size.width, y: visible.minY),
+            CGPoint(x: visible.minX, y: visible.minY)
+        ]
+        return candidates.first {
+            let rect = CGRect(origin: $0, size: size)
+            return visible.contains(rect) && !rect.intersects(target)
+        }
+    }
+
+    static func layout(for target: CGRect, fullSize: CGSize, visibleFrames: [CGRect]) -> Layout? {
+        for (size, compact) in [(fullSize, false), (CGSize(width: 280, height: 76), true)] {
+            for visible in visibleFrames {
+                if let origin = origin(for: target, size: size, visible: visible) {
+                    return Layout(frame: CGRect(origin: origin, size: size), isCompact: compact)
+                }
+            }
+        }
+        return nil
+    }
+}
+
 private final class CaptureExtensionHUDPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
 
 @MainActor
-private final class CaptureExtensionHUDController: NSObject {
-    enum Kind {
-        case scrolling
-        case gif
-    }
+private final class CaptureExtensionHUDState: ObservableObject {
+    @Published var preview: NSImage?
+    @Published var status = "正在建立首帧…"
+    @Published var detail = ""
+    @Published var isCompleting = false
+}
 
+private struct CaptureExtensionHUDView: View {
+    @ObservedObject var state: CaptureExtensionHUDState
+    let title: String
+    let compact: Bool
+    let theme: ThemeDefinition
+    let finish: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if !compact {
+                Text(title).font(.system(size: 15, weight: .semibold))
+                if let preview = state.preview {
+                    Image(nsImage: preview).resizable().scaledToFit().frame(maxHeight: 184)
+                }
+            }
+            Text(state.status).font(.system(size: 12, weight: .medium)).lineLimit(1)
+            if !compact { Text(state.detail).font(.system(size: 11)).foregroundStyle(theme.text.secondary.color).lineLimit(3) }
+            HStack(spacing: 8) {
+                SettingsActionButton("取消", symbol: "xmark", theme: theme, compact: true, action: cancel)
+                    .keyboardShortcut(.cancelAction)
+                SettingsActionButton("完成", symbol: "checkmark", theme: theme, compact: true, action: finish)
+                    .keyboardShortcut(.defaultAction)
+            }
+            .disabled(state.isCompleting)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .foregroundStyle(theme.text.primary.color)
+        .background(theme.panel.fallback.color, in: RoundedRectangle(cornerRadius: 11))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
+        .help(state.detail)
+    }
+}
+
+@MainActor
+private final class CaptureExtensionHUDController {
+    enum Kind { case scrolling, gif }
     var onFinish: (() -> Void)?
     var onCancel: (() -> Void)?
-
     private let borderPanel: NSPanel
     private let controlsPanel: CaptureExtensionHUDPanel
-    private let previewView = NSImageView()
-    private let statusLabel = NSTextField(labelWithString: "")
-    private let detailLabel = NSTextField(labelWithString: "")
+    private let state = CaptureExtensionHUDState()
+    private var escapeHotKey: GlobalHotKeyController?
+    private var localKeyMonitor: Any?
 
-    init(frame: CGRect, kind: Kind) {
-        borderPanel = NSPanel(
-            contentRect: frame,
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        controlsPanel = CaptureExtensionHUDPanel(
-            contentRect: CGRect(x: 0, y: 0, width: kind == .scrolling ? 184 : 210, height: kind == .scrolling ? 326 : 360),
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        super.init()
-        configureBorder(frame: frame)
-        configureControls(frame: frame, kind: kind)
+    init(frame: CGRect, kind: Kind) throws {
+        let fullSize = CGSize(width: 210, height: 326)
+        let screens = NSScreen.screens.sorted { $0.frame.intersects(frame) && !$1.frame.intersects(frame) }
+        guard let layout = CaptureExtensionControlsPlacement.layout(
+            for: frame, fullSize: fullSize, visibleFrames: screens.map(\.visibleFrame)
+        ) else {
+            throw ScreenshotCoordinatorError.noCaptureControlsSpace
+        }
+        let theme = ThemeRegistry.shared.definition(for: ThemeStore().theme)
+        borderPanel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        controlsPanel = CaptureExtensionHUDPanel(contentRect: layout.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let border = NSView(frame: CGRect(origin: .zero, size: frame.size))
+        border.wantsLayer = true
+        border.layer?.borderWidth = 2
+        border.layer?.borderColor = theme.accent.nsColor.cgColor
+        borderPanel.contentView = border
+        borderPanel.ignoresMouseEvents = true
+        for panel in [borderPanel, controlsPanel] {
+            panel.level = .screenSaver
+            panel.hidesOnDeactivate = false
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = false
+            panel.isMovableByWindowBackground = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        }
+        controlsPanel.contentView = NSHostingView(rootView: CaptureExtensionHUDView(
+            state: state, title: kind == .scrolling ? "滚动截图" : "GIF 录制",
+            compact: layout.isCompact, theme: theme,
+            finish: { [weak self] in self?.onFinish?() }, cancel: { [weak self] in self?.onCancel?() }
+        ))
     }
 
     func show() {
         borderPanel.orderFrontRegardless()
         controlsPanel.makeKeyAndOrderFront(nil)
+        installKeyboardShortcuts()
     }
-
     func update(preview: CGImage?, status: String, detail: String) {
-        if let preview {
-            previewView.image = NSImage(
-                cgImage: preview,
-                size: NSSize(width: preview.width, height: preview.height)
-            )
-        }
-        statusLabel.stringValue = status
-        detailLabel.stringValue = detail
+        if let preview { state.preview = NSImage(cgImage: preview, size: .zero) }
+        state.status = status
+        state.detail = detail
     }
-
+    func setCompleting(_ value: Bool) {
+        state.isCompleting = value
+        if value {
+            removeKeyboardShortcuts()
+            // 完成后不再采集；保存对话框出现前撤下选区与采集控制栏。
+            borderPanel.orderOut(nil)
+            controlsPanel.orderOut(nil)
+        } else {
+            // 保存失败时只恢复重试操作，已经结束的选区不能重新出现。
+            controlsPanel.makeKeyAndOrderFront(nil)
+            installKeyboardShortcuts()
+        }
+    }
     func dismiss() {
+        removeKeyboardShortcuts()
         borderPanel.orderOut(nil)
         controlsPanel.orderOut(nil)
     }
 
-    private func configureBorder(frame: CGRect) {
-        let border = NSView(frame: CGRect(origin: .zero, size: frame.size))
-        border.wantsLayer = true
-        border.layer?.borderWidth = 2
-        border.layer?.borderColor = NSColor.systemCyan.cgColor
-        border.layer?.backgroundColor = NSColor.clear.cgColor
-        borderPanel.contentView = border
-        borderPanel.level = .screenSaver
-        borderPanel.isOpaque = false
-        borderPanel.backgroundColor = .clear
-        borderPanel.hasShadow = false
-        borderPanel.ignoresMouseEvents = true
-        borderPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+    private func installKeyboardShortcuts() {
+        removeKeyboardShortcuts()
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, !self.state.isCompleting else { return event }
+            if event.keyCode == 53 {
+                self.onCancel?()
+                return nil
+            }
+            if event.keyCode == 36 || event.keyCode == 76 {
+                self.onFinish?()
+                return nil
+            }
+            return event
+        }
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            let hotKey = GlobalHotKeyController(identifier: 9_903)
+            try? hotKey.start(shortcut: .init(modifiers: [], key: "escape")) { [weak self] _ in
+                guard let self, !self.state.isCompleting else { return }
+                self.onCancel?()
+            }
+            escapeHotKey = hotKey
+        }
     }
 
-    private func configureControls(frame: CGRect, kind: Kind) {
-        let container = NSView()
-        container.wantsLayer = true
-        container.layer?.backgroundColor = NSColor(calibratedWhite: 0.055, alpha: 0.84).cgColor
-        container.layer?.cornerRadius = 11
-        container.layer?.borderWidth = 0.7
-        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.13).cgColor
-        container.layer?.masksToBounds = true
+    private func removeKeyboardShortcuts() {
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+        escapeHotKey?.stop()
+        escapeHotKey = nil
+    }
+}
 
-        let title = NSTextField(labelWithString: kind == .scrolling ? "滚动截图" : "GIF 录制")
-        title.font = .systemFont(ofSize: 15, weight: .semibold)
-        title.textColor = NSColor.white.withAlphaComponent(0.94)
-        statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        statusLabel.textColor = NSColor.white.withAlphaComponent(0.72)
-        statusLabel.stringValue = kind == .scrolling ? "请在选区内单向滚动" : "正在录制选区"
-        detailLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        detailLabel.textColor = NSColor.white.withAlphaComponent(0.48)
-        detailLabel.stringValue = kind == .scrolling ? "正在建立首帧…" : "00:00 / 00:30"
-        detailLabel.alignment = .center
+/// 只在导出成功后登记历史；不保留配置立即删除本会话的内部文件。
+@MainActor
+struct CaptureExtensionOutputFinalizer {
+    var export: (ScreenshotArtifact, URL) async throws -> Void
+    var register: (ScreenshotArtifact, ScreenshotHistoryConfiguration) async throws -> Void
+    var remove: (ScreenshotArtifact) throws -> Void
 
-        previewView.imageScaling = .scaleProportionallyDown
-        previewView.wantsLayer = true
-        previewView.layer?.backgroundColor = NSColor.clear.cgColor
-
-        let finish = NSButton(title: "完成", target: self, action: #selector(finishPressed))
-        finish.bezelStyle = .rounded
-        finish.keyEquivalent = "\r"
-        let cancel = NSButton(title: "取消", target: self, action: #selector(cancelPressed))
-        cancel.bezelStyle = .rounded
-        cancel.keyEquivalent = "\u{1b}"
-        let buttons = NSStackView(views: [cancel, finish])
-        buttons.orientation = .horizontal
-        buttons.distribution = .fillEqually
-        buttons.spacing = 8
-
-        let stack = NSStackView(views: [title, statusLabel, previewView, detailLabel, buttons])
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = kind == .scrolling ? 7 : 9
-        stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(stack)
-        controlsPanel.contentView = container
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: container.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            previewView.widthAnchor.constraint(equalToConstant: kind == .scrolling ? 132 : 174),
-            previewView.heightAnchor.constraint(equalToConstant: kind == .scrolling ? 184 : 210),
-            buttons.widthAnchor.constraint(equalToConstant: kind == .scrolling ? 148 : 174)
-        ])
-
-        controlsPanel.level = .screenSaver
-        controlsPanel.isOpaque = false
-        controlsPanel.backgroundColor = .clear
-        controlsPanel.hasShadow = false
-        controlsPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        controlsPanel.setFrameOrigin(panelOrigin(for: frame, size: controlsPanel.frame.size))
+    func finishScrolling(
+        copy: () throws -> Void,
+        chooseDestination: () throws -> URL?,
+        createArtifact: () async throws -> ScreenshotArtifact,
+        history: ScreenshotHistoryConfiguration
+    ) async throws -> URL? {
+        try Task.checkCancellation()
+        try copy()
+        guard let destination = try chooseDestination() else { return nil }
+        try Task.checkCancellation()
+        let artifact = try await createArtifact()
+        try await finish(artifact, destination: destination, history: history)
+        return destination
     }
 
-    private func panelOrigin(for target: CGRect, size: CGSize) -> CGPoint {
-        let screen = NSScreen.screens.first(where: { $0.frame.intersects(target) }) ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? target.insetBy(dx: -300, dy: -300)
-        let rightX = target.maxX + 12
-        let x = rightX + size.width <= visible.maxX
-            ? rightX
-            : max(visible.minX, target.minX - size.width - 12)
-        let y = min(max(target.midY - size.height / 2, visible.minY), visible.maxY - size.height)
-        return CGPoint(x: x, y: y)
+    func finish(_ artifact: ScreenshotArtifact, destination: URL?, history: ScreenshotHistoryConfiguration) async throws {
+        try Task.checkCancellation()
+        if let destination { try await export(artifact, destination) }
+        try Task.checkCancellation()
+        if history.isEnabled {
+            try await register(artifact, history)
+        } else if !history.keepsFilesWhenDisabled {
+            try remove(artifact)
+        }
     }
-
-    @objc private func finishPressed() { onFinish?() }
-    @objc private func cancelPressed() { onCancel?() }
 }
 
 @MainActor
@@ -538,40 +408,52 @@ final class SystemScreenshotCaptureExtensionRouter: ScreenshotCaptureExtensionRo
     private let pasteboardWriter: ScreenshotPasteboardWriter
     private let client: ScreenshotClient
     private let historyConfigurationProvider: @MainActor () -> ScreenshotHistoryConfiguration
+    /// 读取截图配置（保存位置、输出格式等），使滚动截图与普通截图遵循同一套偏好。
+    private let configurationProvider: @MainActor () -> ScreenshotFeatureConfiguration
     private var hud: CaptureExtensionHUDController?
     private var activeTask: Task<Void, Never>?
     private var continuation: CheckedContinuation<FeatureActionResult, any Error>?
     private var scrollingProcessor: ScrollingCaptureProcessor?
     private var gifEncoder: GIFRecordingEncoder?
+    private var gifRecordingStartedAt: TimeInterval?
     private var currentSampler: CaptureExtensionFrameSampler?
     private var outputURL: URL?
     private var completionTask: Task<Void, Never>?
     private var sessionID: UUID?
     private var isCompleting = false
+    private var isStarting = false
 
     init(
         pasteboardWriter: ScreenshotPasteboardWriter = ScreenshotPasteboardWriter(),
         client: ScreenshotClient = ScreenshotClient(),
-        historyConfigurationProvider: @escaping @MainActor () -> ScreenshotHistoryConfiguration = { .init() }
+        historyConfigurationProvider: @escaping @MainActor () -> ScreenshotHistoryConfiguration = { .init() },
+        configurationProvider: @escaping @MainActor () -> ScreenshotFeatureConfiguration = { .init() }
     ) {
         self.pasteboardWriter = pasteboardWriter
         self.client = client
         self.historyConfigurationProvider = historyConfigurationProvider
+        self.configurationProvider = configurationProvider
     }
 
     func start(_ request: ScreenshotCaptureExtensionRequest) async throws -> FeatureActionResult {
-        guard continuation == nil, activeTask == nil, completionTask == nil else {
+        guard !isStarting, continuation == nil, activeTask == nil, completionTask == nil else {
             throw ScreenshotCoordinatorError.busy
         }
+        isStarting = true
+        defer { isStarting = false }
         let sampler = try await CaptureExtensionFrameSampler.make(
             target: request.target,
-            windowShadow: request.windowShadow
+            windowShadow: request.windowShadow,
+            maximumPixelDimension: request.kind == .gifRecording ? 1280 : nil, client: client
         )
+        if Task.isCancelled { await sampler.close(); throw CancellationError() }
+        let kind: CaptureExtensionHUDController.Kind = request.kind == .scrollingCapture ? .scrolling : .gif
+        let hud: CaptureExtensionHUDController
+        do { hud = try CaptureExtensionHUDController(frame: sampler.pointFrame, kind: kind) }
+        catch { await sampler.close(); throw error }
         let sessionID = UUID()
         self.sessionID = sessionID
         currentSampler = sampler
-        let kind: CaptureExtensionHUDController.Kind = request.kind == .scrollingCapture ? .scrolling : .gif
-        let hud = CaptureExtensionHUDController(frame: sampler.pointFrame, kind: kind)
         hud.onFinish = { [weak self] in self?.complete(sessionID: sessionID) }
         hud.onCancel = { [weak self] in self?.cancel(sessionID: sessionID) }
         self.hud = hud
@@ -592,7 +474,7 @@ final class SystemScreenshotCaptureExtensionRouter: ScreenshotCaptureExtensionRo
                 Task { @MainActor [weak self] in self?.cancel(sessionID: sessionID) }
             }
         } catch {
-            tearDownUI()
+            if self.sessionID == sessionID { tearDownUI() }
             throw error
         }
     }
@@ -626,15 +508,21 @@ final class SystemScreenshotCaptureExtensionRouter: ScreenshotCaptureExtensionRo
                 let processor = try ScrollingCaptureProcessor(firstFrame: first)
                 scrollingProcessor = processor
                 let initial = try await processor.initialPreview()
+                try Task.checkCancellation()
+                guard self.sessionID == sessionID else { return }
                 hud?.update(
                     preview: initial,
                     status: "请在选区内单向滚动",
                     detail: "已捕获 \(first.height) px"
                 )
                 while !Task.isCancelled {
-                    try await Task.sleep(for: .milliseconds(70))
+                    // 采样间隔从 70 ms 收紧到 50 ms：同样一次滚动被切成更多帧，
+                    // 相邻两帧的位移更小，不容易超出重叠窗口而被整帧拒绝。
+                    try await Task.sleep(for: .milliseconds(50))
                     let frame = try await sampler.capture()
                     let update = try await processor.append(frame)
+                    try Task.checkCancellation()
+                    guard self.sessionID == sessionID else { return }
                     if !applyScrolling(update) { return }
                 }
             } catch is CancellationError {
@@ -679,16 +567,28 @@ final class SystemScreenshotCaptureExtensionRouter: ScreenshotCaptureExtensionRo
             gifEncoder = encoder
             activeTask = Task { [weak self] in
                 guard let self else { return }
+                let frameInterval: TimeInterval = 1.0 / 15.0
                 let startedAt = ProcessInfo.processInfo.systemUptime
+                gifRecordingStartedAt = startedAt
+                var nextFrameElapsed: TimeInterval = 0
                 do {
                     while !Task.isCancelled {
+                        let nowElapsed = ProcessInfo.processInfo.systemUptime - startedAt
+                        if nowElapsed < nextFrameElapsed {
+                            try await Task.sleep(for: .seconds(nextFrameElapsed - nowElapsed))
+                        }
                         let frame = try await sampler.capture()
+                        try Task.checkCancellation()
+                        guard self.sessionID == sessionID, !isCompleting else { return }
                         let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
                         let decision = try await encoder.append(frame, at: elapsed)
+                        try Task.checkCancellation()
+                        guard self.sessionID == sessionID else { return }
                         switch decision {
                         case .skipped:
-                            break
+                            nextFrameElapsed = elapsed + 0.01
                         case let .appended(frameCount):
+                            nextFrameElapsed = (floor(elapsed / frameInterval) + 1) * frameInterval
                             let seconds = min(30, Int(elapsed))
                             hud?.update(
                                 preview: frame,
@@ -699,11 +599,11 @@ final class SystemScreenshotCaptureExtensionRouter: ScreenshotCaptureExtensionRo
                             complete(sessionID: sessionID)
                             return
                         }
-                        try await Task.sleep(for: .milliseconds(25))
                     }
                 } catch is CancellationError {
                     return
                 } catch {
+                    guard !Task.isCancelled, self.sessionID == sessionID, !isCompleting else { return }
                     fail(error, sessionID: sessionID)
                 }
             }
@@ -715,42 +615,73 @@ final class SystemScreenshotCaptureExtensionRouter: ScreenshotCaptureExtensionRo
     private func complete(sessionID: UUID) {
         guard self.sessionID == sessionID, !isCompleting else { return }
         isCompleting = true
+        hud?.setCompleting(true)
         activeTask?.cancel()
         activeTask = nil
         hud?.update(preview: nil, status: "正在生成…", detail: "请稍候")
 
         let processor = scrollingProcessor
         let encoder = gifEncoder
+        let gifStopElapsed = gifRecordingStartedAt.map { ProcessInfo.processInfo.systemUptime - $0 }
         let sampler = currentSampler
-        let completionTask = Task { [weak self] in
+        let sessionOutputURL = outputURL
+        completionTask = Task { [weak self] in
             guard let self else { return }
-            var generatedURL: URL?
+            var generatedURL: URL? = encoder == nil ? nil : sessionOutputURL
             do {
+                try Task.checkCancellation()
+                guard self.sessionID == sessionID else { throw CancellationError() }
+                guard let sampler else { throw ScreenshotFeatureError.targetUnavailable }
+                let finalizer = makeOutputFinalizer()
+                let history = historyConfigurationProvider()
                 if let processor {
                     let image = try await processor.finalImage()
-                    let url = try makeOutputURL(extension: "png", prefix: "Scrolling")
-                    generatedURL = url
-                    outputURL = url
-                    try await Task.detached {
-                        try Self.writePNG(image, to: url)
-                    }.value
                     try Task.checkCancellation()
-                    try pasteboardWriter.writeImage(at: url)
-                    if let sampler {
-                        let artifact = try await Task.detached {
-                            try Self.makeArtifact(image: image, url: url, sampler: sampler)
-                        }.value
-                        let history = historyConfigurationProvider()
-                        do {
-                            try await client.registerArtifact(artifact, history: history)
-                        } catch {
-                            // 截图已经成功生成并复制；历史故障不应让用户丢失结果。
-                            NSLog("Scrolling screenshot history registration failed: %@", String(describing: error))
-                        }
-                    }
+                    let configuration = configurationProvider()
+                    // 安全作用域覆盖选择、导出和历史登记的整个过程。
+                    let resolved = try ScreenshotSaveDestination.resolve(configuration.saveLocation)
+                    defer { resolved.securityScoped?.stopAccessingSecurityScopedResource() }
+                    let suggestedURL = ScreenshotSaveDestination.nextAvailableURL(
+                        in: resolved.directory,
+                        fileName: configuration.suggestedFileName(fileExtension: "png")
+                    )
+                    let destination = try await finalizer.finishScrolling(
+                        copy: { try self.pasteboardWriter.writeImage(image, scaleFactor: sampler.pixelScale) },
+                        chooseDestination: {
+                            self.hud?.update(preview: nil, status: "请选择保存位置", detail: suggestedURL.deletingLastPathComponent().path)
+                            return ScreenshotSavePrompt.chooseDestination(suggestedURL: suggestedURL, contentType: UTType.png.identifier)
+                        },
+                        createArtifact: {
+                            try Task.checkCancellation()
+                            let url = try self.makeOutputURL(extension: "png", prefix: "Scrolling")
+                            generatedURL = url
+                            self.outputURL = url
+                            let scaleFactor = Double(sampler.pixelScale)
+                            return try await Task.detached {
+                                try Self.writePNG(image, scaleFactor: scaleFactor, to: url)
+                                return try Self.makeArtifact(image: image, url: url, sampler: sampler)
+                            }.value
+                        },
+                        history: history
+                    )
+                    outputURL = nil
+                    hud?.update(preview: nil, status: destination == nil ? "已复制到剪贴板" : "已保存", detail: destination?.path ?? "未保存文件或历史")
                 } else if let encoder {
-                    let result = try await encoder.finish()
-                    try pasteboardWriter.writeGIF(at: result.outputURL)
+                    let result = try await encoder.finish(at: gifStopElapsed)
+                    try Task.checkCancellation()
+                    guard self.sessionID == sessionID else { throw CancellationError() }
+                    let url = result.outputURL
+                    // 隐私设置不保留文件时，不向剪贴板暴露即将失效的文件 URL。
+                    try pasteboardWriter.writeGIF(at: url, includesFileURL: history.isEnabled || history.keepsFilesWhenDisabled)
+                    let artifact = try await Task.detached {
+                        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                            throw ScreenshotFeatureError.encodingFailed
+                        }
+                        return try Self.makeArtifact(image: image, url: url, sampler: sampler, contentType: UTType.gif.identifier)
+                    }.value
+                    try await finalizer.finish(artifact, destination: nil, history: history)
+                    outputURL = nil
                 } else {
                     throw ScreenshotFeatureError.encodingFailed
                 }
@@ -761,10 +692,32 @@ final class SystemScreenshotCaptureExtensionRouter: ScreenshotCaptureExtensionRo
                 cancel(sessionID: sessionID)
             } catch {
                 if let generatedURL { try? FileManager.default.removeItem(at: generatedURL) }
-                fail(error, sessionID: sessionID)
+                guard self.sessionID == sessionID else { return }
+                outputURL = nil
+                if processor != nil {
+                    // 长图仍在内存，允许再次完成选择保存；不能把导出失败伪装成成功。
+                    isCompleting = false
+                    completionTask = nil
+                    hud?.setCompleting(false)
+                    hud?.update(preview: nil, status: "保存失败，请重试", detail: ScreenshotRecognitionErrorMessage.text(for: error))
+                } else {
+                    fail(error, sessionID: sessionID)
+                }
             }
         }
-        self.completionTask = completionTask
+    }
+
+    private func makeOutputFinalizer() -> CaptureExtensionOutputFinalizer {
+        CaptureExtensionOutputFinalizer(
+            export: { [client] artifact, destination in
+                _ = try await client.exportArtifact(artifact, to: destination, allowsOverwrite: true)
+            },
+            register: { [client] artifact, history in try await client.registerArtifact(artifact, history: history) },
+            remove: { artifact in
+                let paths = try ScreenshotFeaturePaths.applicationSupport()
+                try FileManager.default.removeItem(at: paths.resolve(relativePath: artifact.relativePath))
+            }
+        )
     }
 
     private func finishSuccessfully(sessionID: UUID) {
@@ -781,6 +734,15 @@ final class SystemScreenshotCaptureExtensionRouter: ScreenshotCaptureExtensionRo
         activeTask = nil
         completionTask?.cancel()
         completionTask = nil
+        if let encoder = gifEncoder {
+            let url = outputURL
+            Task {
+                await encoder.cancel()
+                if let url { try? FileManager.default.removeItem(at: url) }
+            }
+        } else if let outputURL {
+            try? FileManager.default.removeItem(at: outputURL)
+        }
         tearDownUI()
         continuation?.resume(throwing: error)
         continuation = nil
@@ -793,9 +755,11 @@ final class SystemScreenshotCaptureExtensionRouter: ScreenshotCaptureExtensionRo
     }
 
     private func resetState() {
+        if let sampler = currentSampler { Task { await sampler.close() } }
         activeTask = nil
         scrollingProcessor = nil
         gifEncoder = nil
+        gifRecordingStartedAt = nil
         currentSampler = nil
         outputURL = nil
         completionTask = nil
@@ -814,7 +778,7 @@ final class SystemScreenshotCaptureExtensionRouter: ScreenshotCaptureExtensionRo
             .appendingPathExtension(fileExtension)
     }
 
-    nonisolated private static func writePNG(_ image: CGImage, to url: URL) throws {
+    nonisolated private static func writePNG(_ image: CGImage, scaleFactor: Double = 1, to url: URL) throws {
         guard let destination = CGImageDestinationCreateWithURL(
             url as CFURL,
             UTType.png.identifier as CFString,
@@ -823,7 +787,12 @@ final class SystemScreenshotCaptureExtensionRouter: ScreenshotCaptureExtensionRo
         ) else {
             throw ScreenshotFeatureError.encodingFailed
         }
-        CGImageDestinationAddImage(destination, image, nil)
+        let dpi = max(1, scaleFactor) * 72.0
+        let properties: [CFString: Any] = [
+            kCGImagePropertyDPIWidth: dpi,
+            kCGImagePropertyDPIHeight: dpi
+        ]
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
             try? FileManager.default.removeItem(at: url)
             throw ScreenshotFeatureError.encodingFailed
@@ -833,7 +802,8 @@ final class SystemScreenshotCaptureExtensionRouter: ScreenshotCaptureExtensionRo
     nonisolated private static func makeArtifact(
         image: CGImage,
         url: URL,
-        sampler: CaptureExtensionFrameSampler
+        sampler: CaptureExtensionFrameSampler,
+        contentType: String = UTType.png.identifier
     ) throws -> ScreenshotArtifact {
         let paths = try ScreenshotFeaturePaths.applicationSupport()
         let relativePath = try paths.relativePath(for: url)
@@ -850,7 +820,7 @@ final class SystemScreenshotCaptureExtensionRouter: ScreenshotCaptureExtensionRo
                 height: Double(image.height) / Double(scale)
             ),
             pixelSize: .init(width: Double(image.width), height: Double(image.height)),
-            uniformTypeIdentifier: UTType.png.identifier,
+            uniformTypeIdentifier: contentType,
             sha256: digest,
             displays: sampler.displays
         )

@@ -33,7 +33,8 @@ final class DailyTaskPanelController: NSObject, NSWindowDelegate, FeaturePanelSe
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.level = .floating
+        panel.isFloatingPanel = false
+        panel.level = .normal
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
         panel.minSize = NSSize(width: 780, height: 680)
@@ -46,17 +47,17 @@ final class DailyTaskPanelController: NSObject, NSWindowDelegate, FeaturePanelSe
             )
             .environmentObject(themeStore)
         )
-        installWindowTopDragRegion(in: panel)
+        installWindowTopDragRegion(in: panel, height: 28, leadingInset: 68)
     }
 
     var sessionWindow: NSWindow { panel }
+    var remainsVisibleWhenApplicationIsInactive: Bool { true }
 
     func show() {
         cancelFeaturePanelDismissal(panel)
         model.reload()
-        panel.center()
-        NSApp.activate()
-        panel.makeKeyAndOrderFront(nil)
+        TouchScreenPlacement.center(panel)
+        presentFeaturePanelWindow(panel)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -64,11 +65,11 @@ final class DailyTaskPanelController: NSObject, NSWindowDelegate, FeaturePanelSe
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        dismissFeaturePanelAfterResigningKey(panel)
+        dismissFeaturePanelAfterResigningKey(panel, keepsVisible: remainsVisibleWhenApplicationIsInactive)
     }
 }
 
-private struct DailyTaskDraft {
+struct DailyTaskDraft {
     var title = ""
     var detail = ""
     var estimatedMinutes = 25
@@ -95,18 +96,52 @@ private struct DailyTaskDraft {
 }
 
 @MainActor
-private final class DailyTaskPanelModel: ObservableObject {
+final class DailyTaskPanelModel: ObservableObject {
     @Published private(set) var configuration: DailyTaskConfiguration
+    @Published private(set) var persistenceError: String?
+    @Published private(set) var hasUnsavedChanges = false
+    private var loadFailed = false
     private let repository: DailyTaskRepository
+    nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
 
     init(repository: DailyTaskRepository) {
         self.repository = repository
-        configuration = (try? repository.load()) ?? .init()
+        configuration = .init()
+        reload()
+        installDayChangeObservers()
+    }
+
+    deinit {
+        for token in observerTokens {
+            NotificationCenter.default.removeObserver(token)
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+    }
+
+    private func installDayChangeObservers() {
+        observerTokens.append(
+            NotificationCenter.default.addObserver(
+                forName: .NSCalendarDayChanged,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.objectWillChange.send() }
+            }
+        )
+        observerTokens.append(
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.objectWillChange.send() }
+            }
+        )
     }
 
     var todaysTasks: [DailyTask] {
         configuration.tasks
-            .filter { Calendar.current.isDateInToday($0.scheduledDate) }
+            .filter { $0.status != .completed || Calendar.current.isDateInToday($0.scheduledDate) }
     }
 
     var focusTask: DailyTask? {
@@ -123,11 +158,24 @@ private final class DailyTaskPanelModel: ObservableObject {
     }
 
     func reload() {
-        configuration = (try? repository.load()) ?? .init()
-        normalizeFocusTask()
+        guard !hasUnsavedChanges else { return }
+        do {
+            configuration = try repository.load()
+            loadFailed = false
+            persistenceError = nil
+            normalizeFocusTask()
+        } catch {
+            loadFailed = true
+            persistenceError = "读取任务失败：\(error.localizedDescription)。请重试，原有数据不会被覆盖。"
+        }
+    }
+
+    func retryPersistence() {
+        if loadFailed { reload() } else if hasUnsavedChanges { persist() }
     }
 
     func add(_ draft: DailyTaskDraft) {
+        guard !loadFailed else { return }
         let title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return }
         let task = DailyTask(
@@ -145,6 +193,7 @@ private final class DailyTaskPanelModel: ObservableObject {
     }
 
     func update(_ task: DailyTask, with draft: DailyTaskDraft) {
+        guard !loadFailed else { return }
         guard configuration.tasks.contains(where: { $0.id == task.id }) else { return }
 
         if task.status != draft.status {
@@ -178,17 +227,25 @@ private final class DailyTaskPanelModel: ObservableObject {
     }
 
     func moveTask(id: UUID, to destination: DailyTaskStatus) -> Bool {
+        guard !loadFailed else { return false }
         guard configuration.moveTask(id: id, to: destination) else { return false }
+        if destination == .completed,
+           let index = configuration.tasks.firstIndex(where: { $0.id == id }) {
+            configuration.tasks[index].scheduledDate = .now
+        }
+        pruneExpiredCompletedTasks()
         persist()
         return true
     }
 
     func remove(_ task: DailyTask) {
+        guard !loadFailed else { return }
         configuration.removeTask(id: task.id)
         persist()
     }
 
     func setFocusTask(_ id: UUID?) {
+        guard !loadFailed else { return }
         guard let id else {
             _ = configuration.selectFocusTask(id: nil)
             persist()
@@ -205,8 +262,23 @@ private final class DailyTaskPanelModel: ObservableObject {
         persist()
     }
 
+    private func pruneExpiredCompletedTasks() {
+        let cutoff = Date.now.addingTimeInterval(-30 * 86_400)
+        configuration.tasks.removeAll {
+            $0.status == .completed && $0.scheduledDate < cutoff
+        }
+    }
+
     private func persist() {
-        try? repository.save(configuration)
+        guard !loadFailed else { return }
+        do {
+            try repository.save(configuration)
+            hasUnsavedChanges = false
+            persistenceError = nil
+        } catch {
+            hasUnsavedChanges = true
+            persistenceError = "保存失败：\(error.localizedDescription)。当前修改保留在窗口中，请重试。"
+        }
     }
 }
 
@@ -232,11 +304,11 @@ private struct DailyTaskLayoutMetrics {
 
     init(availableHeight: CGFloat) {
         let roomy = availableHeight >= 780
-        horizontalPadding = roomy ? 24 : 21
-        topPadding = roomy ? 26 : 21
+        horizontalPadding = roomy ? 26 : 22
+        topPadding = roomy ? 34 : 30
         bottomPadding = roomy ? 18 : 16
         sectionSpacing = roomy ? 10 : 8
-        headerHeight = roomy ? 44 : 38
+        headerHeight = roomy ? 52 : 48
         summaryHeight = roomy ? 90 : 82
         lowerCardsHeight = roomy ? 170 : 150
         boardRowHeight = roomy ? 60 : 55
@@ -270,17 +342,20 @@ private struct DailyTaskPanelView: View {
             ZStack {
                 PanelThemeBackground(theme: theme, reduceTransparency: reduceTransparency, themeColorOpacity: 0.97)
 
-                Circle()
-                    .fill(theme.interactiveAccent.color.opacity(reduceTransparency ? 0.035 : 0.07))
-                    .frame(width: 430, height: 430)
-                    .blur(radius: 100)
-                    .offset(x: 360, y: -330)
-
                 VStack(spacing: metrics.sectionSpacing) {
                     header
                         .frame(height: metrics.headerHeight)
-                    summaryCard
-                        .frame(height: metrics.summaryHeight)
+                    if let error = model.persistenceError {
+                        HStack(spacing: 10) {
+                            Text(error).font(.system(size: 12)).foregroundStyle(theme.text.secondary.color)
+                            Spacer()
+                            Button("重试") { model.retryPersistence() }
+                                .buttonStyle(.plain).foregroundStyle(theme.interactiveAccent.color)
+                        }
+                        .padding(10)
+                        .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 10))
+                        .accessibilityIdentifier("daily-tasks.persistence-error")
+                    }
                     board(rowHeight: metrics.boardRowHeight)
                     lowerCards
                         .frame(height: metrics.lowerCardsHeight)
@@ -295,17 +370,12 @@ private struct DailyTaskPanelView: View {
             }
         }
         .frame(minWidth: 780, minHeight: 680)
-        .clipShape(RoundedRectangle(cornerRadius: 25, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous))
+        .preferredColorScheme(theme.preferredColorScheme)
         .overlay {
-            RoundedRectangle(cornerRadius: 25, style: .continuous)
-                .stroke(theme.panel.edgeBorder.color, lineWidth: 1)
+            RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous)
+                .stroke(theme.panel.edgeBorder.color, lineWidth: 0.5)
         }
-        .shadow(
-            color: theme.panel.shadow.color.color,
-            radius: theme.panel.shadow.radius,
-            x: theme.panel.shadow.x,
-            y: theme.panel.shadow.y
-        )
         .ignoresSafeArea(.container, edges: .top)
         .sheet(isPresented: $presentsAddTask) {
             DailyTaskEditorSheet(
@@ -358,84 +428,23 @@ private struct DailyTaskPanelView: View {
     }
 
     private var header: some View {
-        VStack(spacing: 5) {
-            Text("每日任务")
-                .font(.system(size: 21, weight: .bold, design: .rounded))
-                .tracking(0.35)
-                .foregroundStyle(theme.text.primary.color)
-            Text("今天 · 已完成 \(completedCount) / \(model.todaysTasks.count) 项")
-                .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                .foregroundStyle(theme.text.secondary.color)
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("每日任务")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(theme.text.primary.color)
+                Text("今天 · 已完成 \(completedCount) / \(model.todaysTasks.count) 项 · 进行中 \(model.inProgressTasks.count)")
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(theme.text.secondary.color)
+            }
+            Spacer()
+            DailyTaskProgressRing(progress: completion, theme: theme, size: 44)
+                .accessibilityLabel("今日完成率")
+                .accessibilityValue("\(Int(completion * 100))%")
         }
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .combine)
-    }
-
-    private var summaryCard: some View {
-        HStack(spacing: 0) {
-            HStack(spacing: 15) {
-                DailyTaskProgressRing(progress: completion, theme: theme)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("今日完成率")
-                        .font(.system(size: 14, weight: .semibold))
-                    Text("目标 \(model.todaysTasks.count) 项")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(theme.text.secondary.color)
-                    DailyTaskLinearProgress(progress: completion, theme: theme)
-                        .frame(maxWidth: 145)
-                        .accessibilityLabel("今日完成率")
-                        .accessibilityValue("\(Int(completion * 100))%")
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            summaryDivider
-
-            HStack(spacing: 14) {
-                Text("\(model.todaysTasks.count)")
-                    .font(.system(size: 38, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("今日任务").font(.system(size: 14, weight: .semibold))
-                    Text("待开始 \(model.tasks(for: .pending).count) · 进行中 \(model.inProgressTasks.count) · 已完成 \(completedCount)")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(theme.text.secondary.color)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .center)
-
-            summaryDivider
-
-            HStack(spacing: 13) {
-                Image(systemName: completion >= 0.5 ? "star.fill" : "sparkles")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(theme.interactiveAccent.color)
-                    .frame(width: 48, height: 48)
-                    .background(theme.interactiveAccent.color.opacity(0.10), in: Circle())
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(statusTitle).font(.system(size: 14, weight: .semibold))
-                    Text(statusSubtitle)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(theme.text.secondary.color)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .center)
-        }
-        .foregroundStyle(theme.text.primary.color)
-        .padding(.horizontal, 20)
-        .frame(maxHeight: .infinity)
-        .background(theme.card.fill.color.opacity(0.92), in: RoundedRectangle(cornerRadius: 19, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 19, style: .continuous)
-                .stroke(theme.card.border.color.opacity(0.82), lineWidth: 1)
-        }
-        .shadow(color: theme.card.shadow.color.color, radius: theme.card.shadow.radius, y: theme.card.shadow.y)
-    }
-
-    private var summaryDivider: some View {
-        Rectangle()
-            .fill(theme.card.border.color.opacity(0.75))
-            .frame(width: 1, height: 54)
     }
 
     private func board(rowHeight: CGFloat) -> some View {
@@ -478,7 +487,7 @@ private struct DailyTaskPanelView: View {
                     .foregroundStyle(theme.interactiveAccent.color)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 6)
-                    .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .accessibilityLabel("选择今日专注事项")
             }
 
@@ -487,7 +496,7 @@ private struct DailyTaskPanelView: View {
                     HStack(spacing: 10) {
                         Image(systemName: "star.fill")
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(Color.orange)
+                            .foregroundStyle(theme.text.permission.color)
                         Text(task.title)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(theme.text.primary.color)
@@ -507,10 +516,10 @@ private struct DailyTaskPanelView: View {
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .background(Color.orange.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(theme.text.permission.color.opacity(0.055), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.orange.opacity(0.24), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(theme.text.permission.color.opacity(0.24), lineWidth: 1)
                 }
             } else {
                 Button { presentsFocusPicker = true } label: {
@@ -518,16 +527,16 @@ private struct DailyTaskPanelView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(theme.interactiveAccent.color)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(theme.card.fill.color.opacity(0.7), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(theme.card.fill.color.opacity(0.7), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(theme.card.fill.color.opacity(0.88), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(theme.card.fill.color.opacity(0.88), in: RoundedRectangle(cornerRadius: theme.card.cornerRadius, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: theme.card.cornerRadius, style: .continuous)
                 .stroke(theme.card.border.color.opacity(0.82), lineWidth: 1)
         }
         .shadow(color: theme.card.shadow.color.color.opacity(0.72), radius: 9, y: 4)
@@ -541,7 +550,7 @@ private struct DailyTaskPanelView: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(theme.text.primary.color)
                     Text("（将打开番茄闹钟）")
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(theme.text.secondary.color)
                 }
                 Spacer()
@@ -573,7 +582,7 @@ private struct DailyTaskPanelView: View {
                         selectedStartTask == nil
                             ? theme.text.weak.color.opacity(0.28)
                             : theme.interactiveAccent.color,
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                     )
             }
             .buttonStyle(.plain)
@@ -582,9 +591,9 @@ private struct DailyTaskPanelView: View {
         }
         .padding(13)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(theme.card.fill.color.opacity(0.88), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(theme.card.fill.color.opacity(0.88), in: RoundedRectangle(cornerRadius: theme.card.cornerRadius, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: theme.card.cornerRadius, style: .continuous)
                 .stroke(theme.card.border.color.opacity(0.82), lineWidth: 1)
         }
         .shadow(color: theme.card.shadow.color.color.opacity(0.72), radius: 9, y: 4)
@@ -602,14 +611,14 @@ private struct DailyTaskPanelView: View {
                     .lineLimit(1)
                 Spacer()
                 Text("\(task.estimatedMinutes) 分钟")
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(theme.text.secondary.color)
             }
             .padding(.horizontal, 10)
             .frame(height: 24)
             .background(
                 selectedStartTaskID == task.id ? theme.card.selectedFill.color : theme.card.fill.color.opacity(0.65),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
             )
         }
         .buttonStyle(.plain)
@@ -632,18 +641,6 @@ private struct DailyTaskPanelView: View {
                 .accessibilityLabel("添加任务")
             }
         }
-    }
-
-    private var statusTitle: String {
-        if model.todaysTasks.isEmpty { return "等待计划" }
-        if completion >= 0.5 { return "状态良好" }
-        return model.inProgressTasks.isEmpty ? "准备开始" : "稳步推进"
-    }
-
-    private var statusSubtitle: String {
-        if model.todaysTasks.isEmpty { return "添加第一项任务" }
-        if completion >= 0.5 { return "继续保持专注，稳步推进" }
-        return model.inProgressTasks.isEmpty ? "选择一项任务开始行动" : "正在朝今日目标前进"
     }
 
     private var selectedStartTask: DailyTask? {
@@ -672,11 +669,11 @@ private struct DailyTaskPanelView: View {
 
     private func categoryChip(_ category: String) -> some View {
         Text(category)
-            .font(.system(size: 9.5, weight: .semibold))
+            .font(.system(size: 10.5, weight: .semibold))
             .foregroundStyle(theme.interactiveAccent.color)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
-            .background(theme.interactiveAccent.color.opacity(0.10), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .background(theme.interactiveAccent.color.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
     private func deadlineLabel(_ deadline: Date) -> String {
@@ -693,24 +690,25 @@ private struct DailyTaskPanelView: View {
 private struct DailyTaskProgressRing: View {
     let progress: Double
     let theme: ThemeDefinition
+    var size: CGFloat = 64
 
     var body: some View {
         ZStack {
             Circle()
-                .stroke(theme.interactiveAccent.color.opacity(0.14), lineWidth: 7)
+                .stroke(theme.text.weak.color.opacity(0.16), lineWidth: size * 0.1)
             Circle()
                 .trim(from: 0, to: progress)
                 .stroke(
-                    AngularGradient(colors: [theme.auxiliaryAccent.color, theme.interactiveAccent.color], center: .center),
-                    style: StrokeStyle(lineWidth: 7, lineCap: .round)
+                    theme.interactiveAccent.color,
+                    style: StrokeStyle(lineWidth: size * 0.1, lineCap: .round)
                 )
                 .rotationEffect(.degrees(-90))
             Text("\(Int(progress * 100))%")
-                .font(.system(size: 19, weight: .semibold, design: .rounded))
+                .font(.system(size: size * 0.28, weight: .semibold))
                 .foregroundStyle(theme.text.primary.color)
                 .monospacedDigit()
         }
-        .frame(width: 64, height: 64)
+        .frame(width: size, height: size)
     }
 }
 
@@ -760,14 +758,14 @@ private struct DailyTaskBoardColumn: View {
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(theme.text.primary.color)
                 Text("\(tasks.count)")
-                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(theme.text.secondary.color)
                     .frame(minWidth: 23, minHeight: 23)
                     .background(theme.shortcut.fill.color, in: Circle())
                 Spacer()
                 if status != .completed {
                     Image(systemName: "arrow.right")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(theme.text.weak.color)
                         .accessibilityHidden(true)
                 }
@@ -816,6 +814,7 @@ private struct DailyTaskBoardColumn: View {
                     }
                 }
             }
+            .scrollFadeMask(top: 6, bottom: 6)
             .scrollIndicators(.never)
             .frame(maxHeight: .infinity)
 
@@ -833,14 +832,14 @@ private struct DailyTaskBoardColumn: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
             isDropTargeted ? theme.card.selectedFill.color : theme.card.fill.color.opacity(0.88),
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+            in: RoundedRectangle(cornerRadius: theme.card.cornerRadius, style: .continuous)
         )
         .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: theme.card.cornerRadius, style: .continuous)
                 .stroke(isDropTargeted ? theme.interactiveAccent.color.opacity(0.65) : theme.card.border.color.opacity(0.82), lineWidth: isDropTargeted ? 1.5 : 1)
         }
         .shadow(color: theme.card.shadow.color.color.opacity(0.62), radius: 9, y: 4)
-        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: theme.card.cornerRadius, style: .continuous))
         .dropDestination(for: String.self) { items, _ in
             guard let rawID = items.first, let id = UUID(uuidString: rawID) else { return false }
             return onDropTask(id)
@@ -921,7 +920,7 @@ private struct DailyTaskBoardColumn: View {
                 .padding(.vertical, 7)
                 .background(
                     tooltipFill,
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                 )
                 .shadow(color: theme.tooltip.shadow.color, radius: 10, y: 5)
 
@@ -954,7 +953,7 @@ private struct DailyTaskBoardColumn: View {
     private var iconForeground: Color {
         switch status {
         case .pending: theme.interactiveAccent.color
-        case .inProgress: .orange
+        case .inProgress: theme.text.permission.color
         case .completed: .white
         }
     }
@@ -962,7 +961,7 @@ private struct DailyTaskBoardColumn: View {
     private var iconBackground: Color {
         switch status {
         case .pending: theme.interactiveAccent.color.opacity(0.12)
-        case .inProgress: Color.orange.opacity(0.14)
+        case .inProgress: theme.text.permission.color.opacity(0.14)
         case .completed: theme.text.success.color
         }
     }
@@ -979,24 +978,29 @@ private struct DailyTaskBoardRow: View {
     @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
+            Capsule()
+                .fill(priorityBarColor)
+                .frame(width: 3, height: 30)
+                .accessibilityHidden(true)
+
             VStack(alignment: .leading, spacing: 5) {
                 Text(task.title)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(task.status == .completed ? theme.text.secondary.color : theme.text.primary.color)
                     .strikethrough(task.status == .completed, color: theme.text.secondary.color)
                     .lineLimit(1)
                 HStack(spacing: 6) {
                     Text(task.category)
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(theme.interactiveAccent.color)
-                        .padding(.horizontal, 6)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(theme.text.secondary.color)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(theme.interactiveAccent.color.opacity(0.09), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .background(theme.shortcut.fill.color, in: Capsule())
                     if task.priority == .urgent || task.priority == .high {
                         Text(task.priority.title)
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(task.priority == .urgent ? theme.text.failure.color : .orange)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(task.priority == .urgent ? theme.text.failure.color : theme.text.permission.color)
                     }
                 }
             }
@@ -1006,21 +1010,22 @@ private struct DailyTaskBoardRow: View {
             if isHovered {
                 Button(action: onRemove) {
                     Image(systemName: "trash")
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(theme.text.failure.color)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("删除任务 \(task.title)")
             } else {
                 Text(trailingText)
-                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
                     .foregroundStyle(trailingColor)
                     .multilineTextAlignment(.trailing)
                     .lineLimit(2)
             }
         }
-        .padding(.horizontal, 15)
+        .padding(.horizontal, 14)
         .frame(minHeight: rowHeight)
         .contentShape(Rectangle())
         .onHover { isHovered in
@@ -1031,6 +1036,15 @@ private struct DailyTaskBoardRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(task.title)，\(task.status.title)，\(trailingText)")
         .accessibilityHint("双击编辑；长按可拖动到其他看板")
+    }
+
+    /// 左侧细条表示优先级：紧急用错误色，较高用警示色，其余为中性灰。
+    private var priorityBarColor: Color {
+        switch task.priority {
+        case .urgent: theme.text.failure.color
+        case .high: theme.text.permission.color
+        default: theme.text.weak.color.opacity(0.5)
+        }
     }
 
     private var trailingText: String {
@@ -1070,7 +1084,7 @@ private struct DailyTaskEditorSheet: View {
     let onSave: (DailyTaskDraft) -> Void
 
     @State private var draft: DailyTaskDraft
-    @State private var dueDate: Date? = Calendar.current.startOfDay(for: .now)
+    @State private var dueDate: Date? = nil
     @State private var dueTime = "18:00"
     @State private var expandedField: DropdownField?
 
@@ -1093,7 +1107,7 @@ private struct DailyTaskEditorSheet: View {
             _dueDate = State(initialValue: Calendar.current.startOfDay(for: deadline))
             let components = Calendar.current.dateComponents([.hour, .minute], from: deadline)
             _dueTime = State(initialValue: String(format: "%02d:%02d", components.hour ?? 18, components.minute ?? 0))
-        } else if task != nil {
+        } else {
             _dueDate = State(initialValue: nil)
         }
     }
@@ -1102,7 +1116,7 @@ private struct DailyTaskEditorSheet: View {
         VStack(alignment: .leading, spacing: 13) {
             HStack {
                 Text(task == nil ? "添加任务" : "编辑任务")
-                    .font(.system(size: 19, weight: .bold, design: .rounded))
+                    .font(.system(size: 19, weight: .bold))
                     .foregroundStyle(theme.text.primary.color)
                 Spacer()
                 Button(action: cancelEditor) {
@@ -1124,8 +1138,9 @@ private struct DailyTaskEditorSheet: View {
                     .foregroundStyle(theme.text.primary.color)
                     .padding(.horizontal, 12)
                     .frame(height: 38)
-                    .background(theme.search.fill.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay { RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(theme.search.border.color, lineWidth: 1) }
+                    .background(theme.search.fill.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(theme.search.border.color, lineWidth: 1) }
+                    .onSubmit { if canSave { saveEditor() } }
                     .accessibilityIdentifier("daily-tasks.editor.title")
             }
 
@@ -1148,8 +1163,8 @@ private struct DailyTaskEditorSheet: View {
                         .background(Color.clear)
                 }
                 .frame(height: 126)
-                .background(theme.search.fill.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay { RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(theme.search.border.color, lineWidth: 1) }
+                .background(theme.search.fill.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(theme.search.border.color, lineWidth: 1) }
                 .accessibilityIdentifier("daily-tasks.editor.detail")
             }
 
@@ -1228,12 +1243,12 @@ private struct DailyTaskEditorSheet: View {
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(theme.text.primary.color)
                         Text("勾选后会替换当前专注事项")
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(theme.text.secondary.color)
                     }
                     Spacer()
                     Image(systemName: "star.fill")
-                        .foregroundStyle(Color.orange)
+                        .foregroundStyle(theme.text.permission.color)
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 45)
@@ -1251,7 +1266,7 @@ private struct DailyTaskEditorSheet: View {
                         .foregroundStyle(theme.text.primary.color)
                         .frame(maxWidth: .infinity, minHeight: 40)
                         .contentShape(Rectangle())
-                        .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .background(theme.shortcut.fill.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("daily-tasks.editor.cancel")
@@ -1263,7 +1278,7 @@ private struct DailyTaskEditorSheet: View {
                         .contentShape(Rectangle())
                         .background(
                             canSave ? theme.interactiveAccent.color : theme.text.weak.color.opacity(0.28),
-                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
                 }
                 .buttonStyle(.plain)
@@ -1278,13 +1293,9 @@ private struct DailyTaskEditorSheet: View {
         .background {
             ZStack {
                 theme.panel.fallback.color
-                Circle()
-                    .fill(theme.interactiveAccent.color.opacity(0.045))
-                    .frame(width: 240, height: 240)
-                    .blur(radius: 70)
-                    .offset(x: 190, y: -250)
             }
         }
+        .onExitCommand { cancelEditor() }
     }
 
     private var canSave: Bool {
@@ -1431,9 +1442,9 @@ private struct DailyTaskDropdown: View {
                 .padding(.horizontal, 10)
                 .frame(maxWidth: .infinity, minHeight: 36)
                 .contentShape(Rectangle())
-                .background(theme.search.fill.color, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(theme.search.fill.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .stroke(isExpanded ? theme.interactiveAccent.color.opacity(0.65) : theme.search.border.color, lineWidth: 1)
                 }
             }
@@ -1466,9 +1477,9 @@ private struct DailyTaskDropdown: View {
                 }
                 .scrollIndicators(.visible)
                 .frame(height: min(CGFloat(options.count) * 32 + 10, 164))
-                .background(theme.panel.fallback.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(theme.panel.fallback.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .stroke(theme.card.border.color, lineWidth: 1)
                 }
                 .shadow(color: theme.card.hoverShadow.color.color, radius: 12, y: 7)
@@ -1493,7 +1504,7 @@ private struct DailyTaskFocusPicker: View {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("今日专注事项")
-                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                        .font(.system(size: 19, weight: .bold))
                     Text("每次只能选择一项，新选择会自动替换")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(theme.text.secondary.color)
@@ -1541,12 +1552,12 @@ private struct DailyTaskFocusPicker: View {
             Spacer()
             if !category.isEmpty {
                 Text(category)
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(theme.interactiveAccent.color)
             }
         }
         .padding(.horizontal, 12)
         .frame(height: 42)
-        .background(isSelected ? theme.card.selectedFill.color : theme.card.fill.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .background(isSelected ? theme.card.selectedFill.color : theme.card.fill.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }

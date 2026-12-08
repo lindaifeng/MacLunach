@@ -226,7 +226,7 @@ struct ThemeStatusToast: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                    .font(.system(size: 13.5, weight: .bold))
                     .foregroundStyle(theme.text.primary.color)
                 if let detail {
                     Text(detail)
@@ -259,7 +259,7 @@ struct ThemePrimaryActionButton: View {
     var body: some View {
         Button(action: action) {
             Label(title, systemImage: systemName)
-                .font(.system(size: 12, weight: .bold, design: .rounded))
+                .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(Color.white)
                 .padding(.horizontal, 14)
                 .frame(height: 34)
@@ -267,5 +267,127 @@ struct ThemePrimaryActionButton: View {
                 .shadow(color: theme.accent.color.opacity(0.22), radius: 10, y: 5)
         }
         .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: reduceMotion))
+    }
+}
+
+/// 滚动区域上下边缘线性平滑淡出蒙版，消除生硬硬切，赋予现代毛玻璃隐入感。
+struct ScrollFadeMask: ViewModifier {
+    var top: CGFloat = 12
+    var bottom: CGFloat = 12
+
+    func body(content: Content) -> some View {
+        content
+            .mask {
+                VStack(spacing: 0) {
+                    if top > 0 {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .black, location: 1)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: top)
+                    }
+
+                    Rectangle().fill(.black)
+
+                    if bottom > 0 {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .black, location: 0),
+                                .init(color: .clear, location: 1)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: bottom)
+                    }
+                }
+            }
+    }
+}
+
+extension View {
+    func scrollFadeMask(top: CGFloat = 12, bottom: CGFloat = 12) -> some View {
+        modifier(ScrollFadeMask(top: top, bottom: bottom))
+    }
+}
+
+/// 高质感主题化空状态与引导插画组件。
+struct ThemedEmptyStateView: View {
+    let systemImage: String
+    let title: String
+    let message: String
+    let theme: ThemeDefinition
+    var tipShortcut: String? = nil
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(theme.card.fill.color.opacity(0.85))
+                    .frame(width: 52, height: 52)
+                    .overlay {
+                        Circle().stroke(theme.card.border.color.opacity(0.65), lineWidth: 1)
+                    }
+                    .shadow(color: theme.interactiveAccent.color.opacity(0.12), radius: 10, y: 4)
+
+                Image(systemName: systemImage)
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(theme.interactiveAccent.color)
+            }
+
+            VStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(theme.text.primary.color)
+
+                if !message.isEmpty {
+                    Text(message)
+                        .font(.system(size: 12.5, weight: .regular))
+                        .foregroundStyle(theme.text.secondary.color)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 340)
+                }
+            }
+
+            if let tipShortcut {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.interactiveAccent.color)
+                    Text(tipShortcut)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(theme.text.secondary.color)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(theme.card.fill.color.opacity(0.6), in: Capsule())
+                .overlay {
+                    Capsule().stroke(theme.card.border.color.opacity(0.4), lineWidth: 1)
+                }
+            }
+
+            if let actionTitle, let action {
+                Button(action: action) {
+                    Text(actionTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.interactiveAccent.color)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(theme.interactiveAccent.color.opacity(0.12), in: Capsule())
+                        .overlay {
+                            Capsule().stroke(theme.interactiveAccent.color.opacity(0.28), lineWidth: 1)
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 24)
+        .frame(maxWidth: .infinity, minHeight: 180)
     }
 }

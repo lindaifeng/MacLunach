@@ -261,10 +261,10 @@ function Install() {
   return (
     <section className="install" id="install">
       <div className="shell install__panel" data-reveal>
-        <div className="install__copy"><span className="section-kicker">GET STARTED</span><h2>让一念，<br />从下一次呼出开始。</h2><p>当前为免费开发测试版。下载后将一念拖入“应用程序”，首次打开请在 macOS“隐私与安全性”中选择“仍要打开”。</p></div>
+        <div className="install__copy"><span className="section-kicker">GET STARTED</span><h2>让一念，<br />从下一次呼出开始。</h2><p>当前为免费 Ad Hoc 内测版，不含 7 天开发描述文件。下载后将一念拖入“应用程序”；首次打开如提示无法验证开发者，请前往 macOS“隐私与安全性”选择“仍要打开”。系统翻译可使用已安装的语言包；由应用下载新语言包需要后续 Apple 签名版。</p></div>
         <div className="install__action">
           <DownloadLink className="button button--download"><DownloadSimple size={20} weight="bold" /> 下载一念 {siteConfig.version}</DownloadLink>
-          <small>适用于 {siteConfig.minimumSystem} · 开发签名、尚未公证</small>
+          <small>适用于 {siteConfig.minimumSystem} · Apple Silicon 与 Intel · 临时签名、尚未公证</small>
           <a href="https://github.com/lindaifeng/MacLunach/releases" target="_blank" rel="noreferrer">在 GitHub Releases 查看版本 <ArrowUpRight size={14} /></a>
         </div>
       </div>

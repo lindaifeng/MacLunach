@@ -52,14 +52,13 @@ struct SearchQueryField: NSViewRepresentable {
             textColor: textColor,
             placeholderColor: placeholderColor
         )
+        let placeholderDidChange = context.coordinator.lastPlaceholder != placeholder
+        context.coordinator.lastPlaceholder = placeholder
         textView.placeholderString = placeholder
-        if text.isEmpty, !textView.string.isEmpty {
-            textView.string = ""
-            textView.unmarkText()
-            textView.needsDisplay = true
-        } else if !textView.hasMarkedText(), textView.string != text {
-            textView.string = text
-            textView.needsDisplay = true
+        if text.isEmpty, (!textView.string.isEmpty || textView.hasMarkedText()) {
+            textView.replaceProgrammaticText("")
+        } else if (placeholderDidChange || !textView.hasMarkedText()), textView.string != text {
+            textView.replaceProgrammaticText(text)
         }
 
         if !isFocused {
@@ -82,6 +81,7 @@ struct SearchQueryField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var text: Binding<String>
         var isFocused: Binding<Bool>
+        var lastPlaceholder: String?
 
         init(text: Binding<String>, isFocused: Binding<Bool>) {
             self.text = text
@@ -181,9 +181,38 @@ final class SearchTextView: NSTextView {
         super.keyDown(with: event)
     }
 
+    private var isReplacingProgrammaticText = false
+
+    func replaceProgrammaticText(_ value: String) {
+        isReplacingProgrammaticText = true
+        defer { isReplacingProgrammaticText = false }
+        breakUndoCoalescing()
+        if hasMarkedText() {
+            super.unmarkText()
+        }
+        string = value
+        undoManager?.removeAllActions()
+        setSelectedRange(NSRange(location: value.utf16.count, length: 0))
+        needsDisplay = true
+    }
+
+    override func paste(_ sender: Any?) {
+        guard let raw = NSPasteboard.general.string(forType: .string) else {
+            super.paste(sender)
+            return
+        }
+        let flattened = raw
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+        insertText(flattened, replacementRange: selectedRange())
+    }
+
     override func unmarkText() {
         super.unmarkText()
-        notifyTextChange()
+        if !isReplacingProgrammaticText {
+            notifyTextChange()
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {

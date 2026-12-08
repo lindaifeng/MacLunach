@@ -4,11 +4,57 @@ import CoreGraphics
 import CryptoKit
 import ImageIO
 import ScreenshotFeature
+import SuperRightFeature
 @preconcurrency import ScreenCaptureKit
 import XCTest
 
 @MainActor
 final class ScreenshotXPCIntegrationTests: XCTestCase {
+    func testRealXPCReadsRecentScreenshotArtifacts() async throws {
+        let client = ScreenshotClient()
+        let artifacts = try await client.recentArtifacts(timeout: .seconds(5))
+        XCTAssertLessThanOrEqual(artifacts.count, 20)
+        XCTAssertEqual(Set(artifacts.map(\.id)).count, artifacts.count)
+        let paths = try ScreenshotFeaturePaths.applicationSupport()
+        for artifact in artifacts { _ = try paths.resolve(relativePath: artifact.relativePath) }
+    }
+
+    func testRealXPCFreezesFramesAndCleansFiles() async throws {
+        guard CGPreflightScreenCaptureAccess() else { throw XCTSkip("当前测试宿主尚未取得屏幕录制权限") }
+        let client = ScreenshotClient()
+        let content = try await client.freezeSelectionContent()
+        XCTAssertFalse(content.frozenArtifacts.isEmpty)
+        do {
+            let paths = try ScreenshotFeaturePaths.applicationSupport()
+            for artifact in content.frozenArtifacts {
+                let url = try paths.resolve(relativePath: artifact.relativePath)
+                let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+                let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+                XCTAssertEqual(image.width, Int(artifact.pixelSize.width))
+                XCTAssertEqual(image.height, Int(artifact.pixelSize.height))
+            }
+            for artifact in content.frozenArtifacts { try await client.deleteArtifact(artifact) }
+            for artifact in content.frozenArtifacts {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: try paths.resolve(relativePath: artifact.relativePath).path))
+            }
+        } catch {
+            for artifact in content.frozenArtifacts { try? await client.deleteArtifact(artifact) }
+            throw error
+        }
+    }
+
+    func testFileActionServiceAcceptsAdHocHostApplication() async throws {
+        let client = FileActionServiceClient()
+        let response = try await client.ping(timeout: .seconds(5))
+
+        XCTAssertGreaterThan(response.processID, 0)
+        XCTAssertNotEqual(
+            response.processID,
+            ProcessInfo.processInfo.processIdentifier
+        )
+        XCTAssertLessThan(abs(response.timestamp.timeIntervalSinceNow), 5)
+    }
+
     func testServiceRestartsAfterCrashWithoutTerminatingHostApplication() async throws {
         let client = ScreenshotClient()
         let appPID = ProcessInfo.processInfo.processIdentifier

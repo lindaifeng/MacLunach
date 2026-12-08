@@ -372,7 +372,8 @@ public struct FileActionServiceRelayRequest: Codable, Equatable, Sendable {
         self.responseChallenge = responseChallenge
         self.action = action
         self.createdAt = createdAt
-        self.expiresAt = expiresAt ?? createdAt.addingTimeInterval(12)
+        let defaultTTL: TimeInterval = action.name == "move" ? 130 : 12
+        self.expiresAt = expiresAt ?? createdAt.addingTimeInterval(defaultTTL)
     }
 
     public func isExpired(at date: Date = Date()) -> Bool { date >= expiresAt }
@@ -409,6 +410,24 @@ public enum FileActionServiceRelay {
     )
 
     private static let hostBundleIdentifier = "me.touch.launcher"
+    private static let inProcessAttentionLock = NSLock()
+    /// 进程内唤醒钩子。`DistributedNotificationCenter` 不会把通知投递给发布进程自身，
+    /// 因此主应用自己发起的中继请求必须靠这个钩子直接触发 drain，否则只能等满超时。
+    nonisolated(unsafe) private static var inProcessAttentionHandler: (@Sendable () -> Void)?
+
+    public static func setInProcessAttentionHandler(_ handler: (@Sendable () -> Void)?) {
+        inProcessAttentionLock.lock()
+        inProcessAttentionHandler = handler
+        inProcessAttentionLock.unlock()
+    }
+
+    /// 触发进程内唤醒回调；未注册回调时为空操作。
+    static func notifyInProcessAttentionHandler() {
+        inProcessAttentionLock.lock()
+        let handler = inProcessAttentionHandler
+        inProcessAttentionLock.unlock()
+        handler?()
+    }
     private static let rootDirectory = SuperRightConfigurationSnapshotStore.defaultURL
         .deletingLastPathComponent()
         .appendingPathComponent("ActionRelay", isDirectory: true)
@@ -425,15 +444,16 @@ public enum FileActionServiceRelay {
 
     public static func perform(
         action: FileActionServiceAction,
-        timeout: Duration = .seconds(6)
+        timeout: Duration? = nil
     ) async throws -> FileActionServiceActionResult {
+        let effectiveTimeout = timeout ?? (action.name == "move" ? .seconds(120) : .seconds(6))
         let request = FileActionServiceRelayRequest(action: action)
         try enqueue(request)
         notifyAndLaunchHost()
         let response = try await waitForResponse(
             requestID: request.id,
             responseChallenge: request.responseChallenge,
-            timeout: timeout
+            timeout: effectiveTimeout
         )
 
         guard response.requestID == request.id else {
@@ -587,11 +607,20 @@ public enum FileActionServiceRelay {
     }
 
     private static func notifyAndLaunchHost() {
+        // 先走进程内钩子：本进程发起的中继请求由宿主直接 drain，不必等外部通知。
+        notifyInProcessAttentionHandler()
         DistributedNotificationCenter.default().post(
             name: notificationName,
             object: nil,
             userInfo: nil
         )
+
+        let isHostRunning = NSRunningApplication
+            .runningApplications(withBundleIdentifier: hostBundleIdentifier)
+            .contains { !$0.isTerminated }
+        guard !isHostRunning else {
+            return
+        }
 
         guard let applicationURL = NSWorkspace.shared.urlForApplication(
             withBundleIdentifier: hostBundleIdentifier
@@ -764,10 +793,12 @@ public actor FileActionServiceRelayHost {
         self.client = client
     }
 
-    public func drainPendingRequests() async {
+    /// 只返回本次实际完成的新建项目；缓存重放不应再次打断 Finder 的编辑状态。
+    public func drainPendingRequests() async -> [URL] {
+        var createdItems: [URL] = []
         while true {
             let requests = FileActionServiceRelay.pendingRequests()
-            guard !requests.isEmpty else { return }
+            guard !requests.isEmpty else { return createdItems }
             completedResponses.prune()
 
             for pending in requests {
@@ -797,7 +828,6 @@ public actor FileActionServiceRelayHost {
                         ))
                     )
                     completedResponses.store(response, for: request)
-                    try? FileActionServiceRelay.writeResponse(response, for: request)
                     FileActionServiceRelay.removeRequest(pending)
                     FileActionServiceRelay.removeCancellation(id: request.id)
                     continue
@@ -810,6 +840,7 @@ public actor FileActionServiceRelayHost {
                 }
 
                 let response: FileActionServiceResponse
+                let serviceTimeout: Duration = request.action.name == "move" ? .seconds(115) : .seconds(5)
                 do {
                     let cancellationMonitor = Task { [client] in
                         while !Task.isCancelled {
@@ -824,7 +855,7 @@ public actor FileActionServiceRelayHost {
                     let result = try await client.perform(
                         action: request.action,
                         requestID: request.id,
-                        timeout: .seconds(4)
+                        timeout: serviceTimeout
                     )
                     if FileActionServiceRelay.isCancelled(id: request.id) {
                         response = .init(
@@ -838,6 +869,9 @@ public actor FileActionServiceRelayHost {
                         )
                     }
                 } catch let error as FileActionServiceClientError {
+                    if error == .timedOut {
+                        _ = try? await client.cancelOperation(requestID: request.id)
+                    }
                     let failure: FileActionServiceFailure
                     if case let .serviceFailure(serviceFailure) = error {
                         failure = serviceFailure
@@ -861,11 +895,16 @@ public actor FileActionServiceRelayHost {
                     try FileActionServiceRelay.writeResponse(response, for: request)
                     FileActionServiceRelay.removeRequest(pending)
                     FileActionServiceRelay.removeCancellation(id: request.id)
+                    if ["createFile", "createFolder"].contains(request.action.name),
+                       case let .actionResult(result) = response.payload,
+                       let url = result.createdURL {
+                        createdItems.append(url)
+                    }
                 } catch {
                     // 请求已经进入终态，避免应用重启后无界重试旧动作。
                     FileActionServiceRelay.removeRequest(pending)
                     FileActionServiceRelay.removeCancellation(id: request.id)
-                    return
+                    return createdItems
                 }
             }
         }

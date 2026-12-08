@@ -86,22 +86,63 @@ struct ScreenshotRetentionControllerTests {
         #expect(try await store.item(id: second.id)?.deletedAt == nil)
     }
 
-    @Test("关闭历史时按配置保留或删除捕获文件")
+    @Test("关闭历史且不保留文件时产物登记为临时文件并在到期后清理")
     func disabledHistoryHonorsFileRetentionSetting() async throws {
         let root = historyTemporaryRoot()
+        let clock = MutableHistoryClock(Date(timeIntervalSince1970: 9_000_000))
         let store = try ScreenshotHistoryStore(rootURL: root)
-        let controller = ScreenshotRetentionController(rootURL: root, store: store)
-        let kept = historyArtifact(id: UUID(), createdAt: Date(), relativePath: "Captures/kept.png")
-        let removed = historyArtifact(id: UUID(), createdAt: Date(), relativePath: "Captures/removed.png")
+        let controller = ScreenshotRetentionController(rootURL: root, store: store, now: { clock.value })
+        let kept = historyArtifact(id: UUID(), createdAt: clock.value, relativePath: "Captures/kept.png")
+        let transient = historyArtifact(id: UUID(), createdAt: clock.value, relativePath: "Captures/transient.png")
         try createHistoryFile(for: kept, under: root)
-        try createHistoryFile(for: removed, under: root)
+        try createHistoryFile(for: transient, under: root)
 
-        try await controller.recordCapture(kept, configuration: .init(isEnabled: false, keepsFilesWhenDisabled: true))
-        try await controller.recordCapture(removed, configuration: .init(isEnabled: false, keepsFilesWhenDisabled: false))
+        try await controller.recordCapture(
+            kept,
+            configuration: .init(isEnabled: false, trashRetentionHours: 24, keepsFilesWhenDisabled: true)
+        )
+        try await controller.recordCapture(
+            transient,
+            configuration: .init(isEnabled: false, trashRetentionHours: 24, keepsFilesWhenDisabled: false)
+        )
 
         #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(kept.relativePath).path))
-        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(removed.relativePath).path))
+        // 不能在 XPC 响应前删除：主进程可能尚未完成复制或钉图。改为登记临时产物，到期后回收。
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(transient.relativePath).path))
         #expect(try await store.recordCount() == 0)
+        #expect(try await store.transientCount() == 1)
+
+        clock.value = clock.value.addingTimeInterval(25 * 3_600)
+        let swept = try await controller.sweepExpiredTransients()
+
+        #expect(swept == [transient.id])
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(transient.relativePath).path))
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(kept.relativePath).path))
+        #expect(try await store.transientCount() == 0)
+    }
+
+    @Test("无历史记录的回收区目录到期后被清理")
+    func discardedArtifactWithoutHistoryIsSweptAfterTTL() async throws {
+        let root = historyTemporaryRoot()
+        let clock = MutableHistoryClock(Date(timeIntervalSince1970: 10_000_000))
+        let store = try ScreenshotHistoryStore(rootURL: root)
+        let artifact = historyArtifact(id: UUID(), createdAt: clock.value, relativePath: "Captures/sweep.png")
+        try createHistoryFile(for: artifact, under: root)
+        let controller = ScreenshotRetentionController(rootURL: root, store: store, now: { clock.value })
+
+        try await controller.discard(artifact, transientRetentionHours: 24)
+
+        let trash = root.appendingPathComponent(".Trash/\(artifact.id.uuidString.lowercased())")
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(artifact.relativePath).path))
+        #expect(FileManager.default.fileExists(atPath: trash.path))
+        #expect(try await store.transientCount() == 1)
+
+        clock.value = clock.value.addingTimeInterval(25 * 3_600)
+        let swept = try await controller.sweepExpiredTransients()
+
+        #expect(swept == [artifact.id])
+        #expect(!FileManager.default.fileExists(atPath: trash.path))
+        #expect(try await store.transientCount() == 0)
     }
 
     @Test("没有历史记录的捕获产物也将原图和缩略图移入回收区")

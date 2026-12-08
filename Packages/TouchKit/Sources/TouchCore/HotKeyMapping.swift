@@ -19,6 +19,7 @@ public enum HotKeyMapping {
     public static func carbonValue(for shortcut: KeyboardShortcut) throws -> CarbonHotKeyValue {
         let keyCode: UInt32
         switch shortcut.key {
+        case "escape": keyCode = 53
         case "space": keyCode = 49
         case "a": keyCode = 0
         case "b": keyCode = 11

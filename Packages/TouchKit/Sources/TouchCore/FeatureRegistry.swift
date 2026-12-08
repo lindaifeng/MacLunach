@@ -69,17 +69,44 @@ public struct FeatureEntry: Sendable {
     }
 }
 
+/// 一次注册判定的结果：通过校验的插件，以及被拒插件的原因。
+/// 宿主用它把被拒插件从界面列表中剔除，并把原因呈现到设置页与日志，
+/// 避免「注册失败被静默丢弃」。
+public struct FeatureRegistrationReport: Sendable {
+    public let acceptedPlugins: [any FeaturePlugin]
+    public let errors: [FeatureRegistrationError]
+
+    public init(acceptedPlugins: [any FeaturePlugin], errors: [FeatureRegistrationError]) {
+        self.acceptedPlugins = acceptedPlugins
+        self.errors = errors
+    }
+
+    /// 被拒插件的 ID 集合（同一插件只会记录一条拒绝原因）。
+    public var rejectedPluginIDs: Set<String> {
+        Set(errors.compactMap { error in
+            switch error {
+            case let .duplicateID(id): return id
+            case let .invalidManifest(pluginID, _): return pluginID
+            case let .incompatibleAPIVersion(pluginID, _): return pluginID
+            case let .minimumHostVersionNotMet(pluginID, _, _): return pluginID
+            case let .unsupportedRequiredCapabilities(pluginID, _): return pluginID
+            }
+        })
+    }
+}
+
 public actor FeatureRegistry {
     private let plugins: [String: any FeaturePlugin]
     private var activatedFeatureIDs: Set<String> = []
     public private(set) var entries: [FeatureEntry]
     public let registrationErrors: [FeatureRegistrationError]
 
-    public init(
-        plugins: [any FeaturePlugin],
-        preferences: FeaturePreferences = .init(),
+    /// 纯函数形式的注册判定：构造器与宿主界面共用同一份结果，
+    /// 保证「界面展示的集合」与「registry 管理的集合」完全一致。
+    public static func registrationReport(
+        for plugins: [any FeaturePlugin],
         hostCompatibility: FeatureHostCompatibility = .current
-    ) {
+    ) -> FeatureRegistrationReport {
         let pluginsByID = Dictionary(grouping: plugins, by: { $0.manifest.id })
         let duplicateIDs = Set(
             pluginsByID.compactMap { id, matches in matches.count > 1 ? id : nil }
@@ -87,7 +114,7 @@ public actor FeatureRegistry {
         var registrationErrors = duplicateIDs.sorted().map(FeatureRegistrationError.duplicateID)
         let acceptedPlugins = plugins.filter { plugin in
             guard !duplicateIDs.contains(plugin.manifest.id) else { return false }
-            let manifestIssues = Self.validationIssues(for: plugin.manifest)
+            let manifestIssues = validationIssues(for: plugin.manifest)
             guard manifestIssues.isEmpty else {
                 registrationErrors.append(
                     .invalidManifest(pluginID: plugin.manifest.id, issues: manifestIssues)
@@ -128,8 +155,21 @@ public actor FeatureRegistry {
             }
             return true
         }
+        return FeatureRegistrationReport(
+            acceptedPlugins: acceptedPlugins,
+            errors: registrationErrors
+        )
+    }
 
-        self.registrationErrors = registrationErrors
+    public init(
+        plugins: [any FeaturePlugin],
+        preferences: FeaturePreferences = .init(),
+        hostCompatibility: FeatureHostCompatibility = .current
+    ) {
+        let report = Self.registrationReport(for: plugins, hostCompatibility: hostCompatibility)
+        let acceptedPlugins = report.acceptedPlugins
+
+        self.registrationErrors = report.errors
         self.plugins = Dictionary(uniqueKeysWithValues: acceptedPlugins.map { ($0.manifest.id, $0) })
         let storedOrder = Dictionary(uniqueKeysWithValues: preferences.order.enumerated().map { ($1, $0) })
         self.entries = acceptedPlugins
@@ -281,6 +321,19 @@ public actor FeatureRegistry {
         guard entries.indices.contains(source), destination >= 0, destination <= entries.count else { return }
         let entry = entries.remove(at: source)
         entries.insert(entry, at: min(destination, entries.count))
+    }
+
+    /// 按功能 ID 重排（把 `sourceID` 插到 `destinationID` 之前）。
+    /// 调用方的列表可能已经过滤掉被拒插件，用索引定位会错位到别的功能，故按 ID 重排。
+    public func move(sourceID: String, before destinationID: String) {
+        guard sourceID != destinationID,
+              let source = entries.firstIndex(where: { $0.manifest.id == sourceID }),
+              let destination = entries.firstIndex(where: { $0.manifest.id == destinationID }) else {
+            return
+        }
+        let entry = entries.remove(at: source)
+        let adjustedDestination = source < destination ? destination - 1 : destination
+        entries.insert(entry, at: min(max(adjustedDestination, 0), entries.count))
     }
 
     public func setVisibility(_ isVisible: Bool, for id: String) throws {

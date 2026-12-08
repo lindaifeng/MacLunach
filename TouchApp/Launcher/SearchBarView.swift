@@ -1,8 +1,8 @@
 import SwiftUI
 
 enum SearchMode: String, CaseIterable {
-    case actions = "动作"
     case applications = "应用"
+    case actions = "动作"
     case files = "文件"
 }
 
@@ -22,8 +22,8 @@ struct SearchBarView: View {
                 .padding(.trailing, 14)
 
             HStack(alignment: .center, spacing: 6) {
-                modeButton(.actions)
                 modeButton(.applications)
+                modeButton(.actions)
                 modeButton(.files)
             }
             .frame(height: 60, alignment: .center)
@@ -37,7 +37,7 @@ struct SearchBarView: View {
                 isFocused: $isFocused,
                 textColor: theme.text.secondary.nsColor,
                 placeholderColor: theme.search.placeholder.nsColor,
-                placeholder: mode == .actions ? "搜索动作" : "搜索应用、文件"
+                placeholder: mode == .actions ? "搜索动作" : (mode == .applications ? "搜索应用" : "搜索文件")
             )
                 .frame(maxWidth: .infinity, minHeight: 30, maxHeight: 30)
                 .contentShape(Rectangle())
@@ -81,13 +81,25 @@ struct SearchBarView: View {
         )
         .overlay {
             searchShape
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [theme.panel.highlight.color.opacity(0.6), Color.clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
+                .allowsHitTesting(false)
+        }
+        .overlay {
+            searchShape
                 .stroke(isFocused ? theme.search.focusedBorder.color : theme.search.border.color, lineWidth: 1)
                 .allowsHitTesting(false)
         }
         .overlay {
             if isFocused {
-                searchShape.stroke(theme.search.focusRing.color, lineWidth: 4)
-                    .padding(-3)
+                searchShape.stroke(theme.search.focusRing.color, lineWidth: 3)
+                    .padding(-2)
                     .allowsHitTesting(false)
             }
         }
@@ -100,22 +112,25 @@ struct SearchBarView: View {
             isFocused = item != .actions
         } label: {
             Text(item.rawValue)
-                .font(.system(size: 15, weight: mode == item ? .semibold : .medium))
+                .font(.system(size: 14, weight: mode == item ? .semibold : .medium))
                 .foregroundStyle(mode == item ? theme.accent.color : theme.text.secondary.color)
-                .frame(width: 38, height: 30, alignment: .center)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background {
+                    if mode == item {
+                        Capsule()
+                            .fill(theme.accent.color.opacity(0.14))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(theme.accent.color.opacity(0.24), lineWidth: 0.8)
+                            )
+                    }
+                }
                 .contentShape(Rectangle())
         }
             .buttonStyle(.plain)
             .accessibilityIdentifier(accessibilityIdentifier(for: item))
             .accessibilityAddTraits(mode == item ? .isSelected : [])
-            .overlay(alignment: .bottom) {
-                if mode == item {
-                    Capsule()
-                        .fill(theme.accent.color)
-                        .frame(width: 26, height: 2)
-                        .allowsHitTesting(false)
-                }
-            }
     }
 
     private func accessibilityIdentifier(for item: SearchMode) -> String {
@@ -176,7 +191,7 @@ private struct SearchIndexProgressIndicator: View {
             .frame(width: 18, height: 18)
 
             Text(activityText)
-                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                .font(.system(size: 10.5, weight: .semibold))
                 .monospacedDigit()
                 .foregroundStyle(theme.text.secondary.color)
                 .frame(minWidth: 62, alignment: .trailing)

@@ -67,8 +67,13 @@ import Testing
     }
 }
 
-@Test func screenshotClientTimeoutCancelsRequestAndInvalidatesConnection() async {
-    let connection = MockScreenshotServiceConnection { _, _, _, _ in }
+@Test func screenshotClientTimeoutOnlyEndsThatRequestAndKeepsConnection() async throws {
+    let connection = MockScreenshotServiceConnection { connection, data, reply, _ in
+        // 第一条请求故意不回复以触发超时；后续请求正常回复，
+        // 用于验证单请求超时不会击毙整条连接、连累并发或后续请求。
+        guard connection.performCount > 1 else { return }
+        reply(try! makeResponse(for: data, payload: .pong(.init(processID: 56))))
+    }
     let client = ScreenshotClient(connectionFactory: { connection })
 
     do {
@@ -81,7 +86,82 @@ import Testing
     }
 
     #expect(connection.cancelledRequestIDs.count == 1)
-    #expect(connection.invalidateCount == 1)
+    #expect(connection.invalidateCount == 0)
+    #expect(!(await client.isIsolated))
+
+    let pong = try await client.ping(timeout: .seconds(1))
+    #expect(pong.processID == 56)
+    #expect(connection.performCount == 2)
+    #expect(connection.invalidateCount == 0)
+}
+
+@Test func screenshotClientCountsTimeoutsSeparatelyFromHardFailures() async {
+    let connection = MockScreenshotServiceConnection { _, _, _, _ in }
+    let client = ScreenshotClient(connectionFactory: { connection })
+
+    for _ in 0..<4 {
+        _ = try? await client.ping(timeout: .milliseconds(30))
+    }
+    // 4 次超时仍视为服务可用：超时只代表某次调用慢，不应触发熔断。
+    #expect(!(await client.isIsolated))
+
+    _ = try? await client.ping(timeout: .milliseconds(30))
+    // 第 5 次超时达到超时阈值后才熔断。
+    #expect(await client.isIsolated)
+}
+
+@Test func screenshotClientRecoversFromIsolationThroughHalfOpenProbe() async throws {
+    let connection = MockScreenshotServiceConnection { _, data, reply, _ in
+        let request = try! JSONDecoder().decode(ScreenshotServiceRequest.self, from: data)
+        let payload: ScreenshotServiceResponsePayload
+        if request.action == .health {
+            payload = .health(.init(processID: 77, activeRequestCount: 0))
+        } else if request.action == .ping {
+            payload = .pong(.init(processID: 77))
+        } else {
+            payload = .failure(.internalFailure("fixture failure"))
+        }
+        reply(try! makeResponse(for: data, payload: payload))
+    }
+    let client = ScreenshotClient(connectionFactory: { connection })
+
+    for _ in 0..<3 {
+        _ = try? await client.perform(
+            action: .custom(name: "unstable", isIdempotent: false),
+            timeout: .seconds(1)
+        )
+    }
+    #expect(await client.healthState == .isolated(consecutiveFailures: 3))
+
+    // 熔断后的普通请求应自动先做一次半开探测；探测成功即恢复并继续完成请求。
+    let pong = try await client.ping(timeout: .seconds(1))
+    #expect(pong.processID == 77)
+    #expect(await client.healthState == .healthy)
+}
+
+@Test func screenshotClientKeepsIsolationWhenHalfOpenProbeFails() async {
+    let connection = MockScreenshotServiceConnection { _, data, reply, _ in
+        reply(try! makeResponse(for: data, payload: .failure(.internalFailure("fixture failure"))))
+    }
+    let client = ScreenshotClient(connectionFactory: { connection })
+
+    for _ in 0..<3 {
+        _ = try? await client.perform(
+            action: .custom(name: "unstable", isIdempotent: false),
+            timeout: .seconds(1)
+        )
+    }
+    #expect(await client.isIsolated)
+
+    do {
+        _ = try await client.ping(timeout: .seconds(1))
+        Issue.record("服务仍未恢复时不应放行请求")
+    } catch let error as ScreenshotFeatureError {
+        #expect(error == .serviceIsolated)
+    } catch {
+        Issue.record("收到非预期错误类型：\(error)")
+    }
+    #expect(await client.isIsolated)
 }
 
 @Test func screenshotClientRetriesOneInterruptedIdempotentRequestOnly() async throws {
@@ -616,4 +696,53 @@ private final class MockScreenshotServiceConnection: ScreenshotServiceConnection
         allowsOverwrite: true,
         timeout: .seconds(1)
     ) == destination)
+}
+
+@Test func screenshotClientDecodesFreezeAndRecentArtifactsOverVersionedProtocol() async throws {
+    let content = ScreenshotSelectionContent(displays: [], windows: [])
+    let connection = MockScreenshotServiceConnection { _, data, reply, _ in
+        let request = try! JSONDecoder().decode(ScreenshotServiceRequest.self, from: data)
+        #expect(request.protocolVersion == ScreenshotServiceProtocolVersion.current)
+        if request.action.name == "freezeContent" {
+            #expect(request.action.isIdempotent)
+            reply(try! makeResponse(for: data, payload: .availableContent(JSONEncoder().encode(content))))
+        } else {
+            #expect(request.action.name == "recentArtifacts")
+            reply(try! makeResponse(for: data, payload: .recentArtifacts(JSONEncoder().encode([ScreenshotArtifact]()))))
+        }
+    }
+    let client = ScreenshotClient(connectionFactory: { connection })
+    #expect(try await client.freezeSelectionContent() == content)
+    #expect(try await client.recentArtifacts().isEmpty)
+}
+
+@Test func screenshotClientRetriesFreezeSelectionContentAfterIdleServiceInterruption() async throws {
+    let expected = ScreenshotSelectionContent(
+        displays: [
+            .init(
+                id: 1,
+                frame: .init(x: 0, y: 0, width: 1440, height: 900),
+                pixelSize: .init(width: 2880, height: 1800),
+                scaleFactor: 2
+            )
+        ],
+        windows: []
+    )
+    let staleConnection = MockScreenshotServiceConnection { connection, _, _, _ in
+        connection.interrupt()
+    }
+    let freshConnection = MockScreenshotServiceConnection { _, data, reply, _ in
+        reply(try! makeResponse(
+            for: data,
+            payload: .availableContent(try! JSONEncoder().encode(expected))
+        ))
+    }
+    let factory = MockScreenshotConnectionFactory([staleConnection, freshConnection])
+    let client = ScreenshotClient(connectionFactory: { factory.makeConnection() })
+
+    let content = try await client.freezeSelectionContent(timeout: .seconds(2))
+
+    #expect(content == expected)
+    #expect(factory.makeCount == 2)
+    #expect(await client.healthState == .healthy)
 }

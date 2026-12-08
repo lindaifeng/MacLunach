@@ -34,8 +34,11 @@ final class OCRPanelController: NSObject, NSWindowDelegate, FeaturePanelSessionC
     private let screenshotCoordinator: any WorkspaceTextCapturing
     private let onTranslate: (TextTranslationRequest) -> Void
     private let onPresented: () -> Void
+    private let onCancelCapture: () -> Void
     private let onClose: () -> Void
     private var isPinned = false
+    private var activeCaptureRequestID: UUID?
+    private var preferredDisplayID: UInt32?
 
     init(
         screenshotCoordinator: any WorkspaceTextCapturing,
@@ -44,11 +47,13 @@ final class OCRPanelController: NSObject, NSWindowDelegate, FeaturePanelSessionC
         copyWriter: @escaping OCRCopyWriter = OCRPanelController.writeToSystemPasteboard,
         onTranslate: @escaping (TextTranslationRequest) -> Void,
         onPresented: @escaping () -> Void = {},
+        onCancelCapture: @escaping () -> Void = {},
         onClose: @escaping () -> Void
     ) {
         self.screenshotCoordinator = screenshotCoordinator
         self.onTranslate = onTranslate
         self.onPresented = onPresented
+        self.onCancelCapture = onCancelCapture
         self.onClose = onClose
         model = OCRWorkspaceModel(
             configurationProvider: configurationProvider,
@@ -71,7 +76,7 @@ final class OCRPanelController: NSObject, NSWindowDelegate, FeaturePanelSessionC
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isFloatingPanel = false
-        panel.level = .floating
+        panel.level = .normal
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
         panel.minSize = Self.minimumWindowSize
@@ -106,7 +111,9 @@ final class OCRPanelController: NSObject, NSWindowDelegate, FeaturePanelSessionC
         )
     }
 
-    func show() {
+    func show(triggerDisplayID: UInt32? = nil) {
+        preferredDisplayID = triggerDisplayID ?? TouchScreenPlacement.activeDisplayID
+        panel.orderOut(nil)
         captureInitialText()
     }
 
@@ -117,6 +124,7 @@ final class OCRPanelController: NSObject, NSWindowDelegate, FeaturePanelSessionC
 
     var sessionWindow: NSWindow { panel }
     var remainsVisibleWhenApplicationIsInactive: Bool { isPinned }
+    var closesWhenApplicationIsInactive: Bool { true }
 
     var isPanelVisible: Bool { panel.isVisible }
 
@@ -133,7 +141,12 @@ final class OCRPanelController: NSObject, NSWindowDelegate, FeaturePanelSessionC
         model.copy()
     }
 
+    func dismissForTesting() {
+        panel.close()
+    }
+
     func windowWillClose(_ notification: Notification) {
+        activeCaptureRequestID = nil
         screenshotCoordinator.cancelWorkspaceTextCapture()
         model.prepareForClose()
         clearPinnedState()
@@ -146,46 +159,74 @@ final class OCRPanelController: NSObject, NSWindowDelegate, FeaturePanelSessionC
 
     private func presentPanel() {
         cancelFeaturePanelDismissal(panel)
-        panel.center()
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        let targetScreen = TouchScreenPlacement.screen(displayID: preferredDisplayID)
+        TouchScreenPlacement.center(panel, on: targetScreen)
+        presentFeaturePanelWindow(panel)
         onPresented()
     }
 
     private func captureInitialText() {
+        let captureRequestID = UUID()
+        activeCaptureRequestID = captureRequestID
+        let targetDisplayID = preferredDisplayID ?? TouchScreenPlacement.activeDisplayID
         Task { [weak self] in
             guard let self else { return }
             do {
-                model.apply(try await screenshotCoordinator.captureTextForWorkspace())
+                let result = try await TouchScreenPlacement.$hotKeyDisplayID.withValue(targetDisplayID) {
+                    try await self.screenshotCoordinator.captureTextForWorkspace(preferredDisplayID: targetDisplayID)
+                }
+                guard activeCaptureRequestID == captureRequestID else { return }
+                model.apply(result)
                 presentPanel()
+            } catch is CancellationError {
+                guard activeCaptureRequestID == captureRequestID else { return }
+                // 用户主动取消框选时，一次性任务彻底结束，直接让位恢复原应用，绝不重新唤出启动器
+                onCancelCapture()
+            } catch let error as ScreenTextCaptureError where error == .cancelled {
+                guard activeCaptureRequestID == captureRequestID else { return }
+                onCancelCapture()
             } catch {
+                guard activeCaptureRequestID == captureRequestID else { return }
                 model.captureFailed(error)
-                onClose()
+                presentTextCaptureErrorHUD(error)
+                onCancelCapture()
             }
         }
     }
 
     private func captureText() {
+        let captureRequestID = UUID()
+        activeCaptureRequestID = captureRequestID
         panel.orderOut(nil)
+        let targetDisplayID = preferredDisplayID ?? TouchScreenPlacement.activeDisplayID
         Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await screenshotCoordinator.captureTextForWorkspace()
+                let result = try await TouchScreenPlacement.$hotKeyDisplayID.withValue(targetDisplayID) {
+                    try await self.screenshotCoordinator.captureTextForWorkspace(preferredDisplayID: targetDisplayID)
+                }
+                guard activeCaptureRequestID == captureRequestID else { return }
                 model.apply(result)
             } catch {
+                guard activeCaptureRequestID == captureRequestID else { return }
                 model.captureFailed(error)
             }
+            guard activeCaptureRequestID == captureRequestID else { return }
             presentPanel()
         }
     }
 
     private func translateText() {
         guard let request = model.translationRequest else { return }
-        panel.orderOut(nil)
+        // OCR 是一次性来源工作区。进入翻译后旧窗口不能后台待命或在下一次
+        // 激活时意外恢复，直接关闭并释放预览与识别文本。
+        panel.close()
         onTranslate(request)
     }
 
     private func openSettings() {
+        // 设置窗口接管当前任务时不保留 OCR 临时面板。
+        panel.close()
         NotificationCenter.default.post(
             name: .openTouchSettings,
             object: TouchSettingsDestination(
@@ -197,8 +238,9 @@ final class OCRPanelController: NSObject, NSWindowDelegate, FeaturePanelSessionC
 
     private func setPinned(_ isPinned: Bool) {
         self.isPinned = isPinned
+        model.isPinned = isPinned
         panel.isFloatingPanel = isPinned
-        panel.level = isPinned ? .statusBar : .floating
+        panel.level = isPinned ? .statusBar : .normal
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = isPinned
             ? [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -208,8 +250,9 @@ final class OCRPanelController: NSObject, NSWindowDelegate, FeaturePanelSessionC
 
     private func clearPinnedState() {
         isPinned = false
+        model.isPinned = false
         panel.isFloatingPanel = false
-        panel.level = .floating
+        panel.level = .normal
         panel.collectionBehavior = []
     }
 
@@ -260,6 +303,7 @@ private final class OCRPanel: NSPanel {
 @MainActor
 private final class OCRWorkspaceModel: ObservableObject {
     @Published var text = ""
+    @Published var isPinned = false
     @Published private(set) var previewImageData: Data?
     @Published private(set) var recognizedLanguageCode: String?
     @Published private(set) var copyConfirmation: String?
@@ -357,7 +401,6 @@ private struct OCRWorkspaceView: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @State private var isPinned = false
     @State private var naturalTextHeight = OCRWorkspaceMetrics.editorMinimumHeight
 
     private var theme: ThemeDefinition {
@@ -365,11 +408,11 @@ private struct OCRWorkspaceView: View {
     }
 
     private var secondaryControlOpacity: Double {
-        theme.id == .graphite ? 0.74 : 1
+        1
     }
 
     private var actionControlOpacity: Double {
-        theme.id == .graphite ? 0.86 : 1
+        1
     }
 
     private var editorHeight: CGFloat {
@@ -412,6 +455,11 @@ private struct OCRWorkspaceView: View {
                     .zIndex(20)
             }
         }
+        .clipShape(RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous)
+                .stroke(theme.panel.edgeBorder.color, lineWidth: 0.5)
+        }
         .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(theme.preferredColorScheme)
         .tint(theme.interactiveAccent.color)
@@ -430,7 +478,7 @@ private struct OCRWorkspaceView: View {
     private var header: some View {
         HStack(spacing: 5.5) {
             Text("文字识别")
-                .font(.system(size: 16, weight: .medium))
+                .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(theme.text.primary.color)
                 .accessibilityLabel("文字识别")
                 .accessibilityIdentifier("ocr.title")
@@ -451,17 +499,17 @@ private struct OCRWorkspaceView: View {
 
             TextWorkspaceToolbarButton(
                 assetName: "MaterialPushPin",
-                tooltip: isPinned ? "取消置顶" : "置顶窗口",
-                accessibilityLabel: isPinned ? "取消置顶" : "置顶文字识别窗口",
+                tooltip: model.isPinned ? "取消置顶" : "置顶窗口",
+                accessibilityLabel: model.isPinned ? "取消置顶" : "置顶文字识别窗口",
                 theme: theme,
-                isSelected: isPinned,
+                isSelected: model.isPinned,
                 size: 28,
                 iconSize: 17,
                 action: togglePinned
             )
             .accessibilityIdentifier("ocr.pin")
-            .accessibilityValue(isPinned ? "已置顶" : "未置顶")
-            .opacity(isPinned ? 1 : secondaryControlOpacity)
+            .accessibilityValue(model.isPinned ? "已置顶" : "未置顶")
+            .opacity(model.isPinned ? 1 : secondaryControlOpacity)
         }
         .padding(.leading, 76)
         .padding(.trailing, 10.5)
@@ -496,17 +544,29 @@ private struct OCRWorkspaceView: View {
                 .interpolation(.high)
                 .scaledToFit()
                 .frame(maxWidth: 247, maxHeight: 104)
-                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .accessibilityLabel("本次框选截图")
                 .accessibilityIdentifier("ocr.preview")
         } else {
-            VStack(spacing: 6) {
-                Image(systemName: "viewfinder")
-                    .font(.system(size: 18, weight: .medium))
+            VStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(theme.interactiveAccent.color.opacity(0.10))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: "viewfinder")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(theme.interactiveAccent.color)
+                }
                 Text("等待框选截图")
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(theme.text.secondary.color)
             }
-            .foregroundStyle(theme.text.weak.color)
+            .frame(maxWidth: .infinity, maxHeight: 104)
+            .background(theme.card.fill.color.opacity(0.18), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(theme.card.border.color.opacity(0.42), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+            }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("ocr.preview-empty-state")
         }
@@ -554,7 +614,7 @@ private struct OCRWorkspaceView: View {
                 tooltip: "翻译文字",
                 accessibilityLabel: "翻译识别文字",
                 theme: theme,
-                usesPrimaryForeground: theme.id == .graphite,
+                usesPrimaryForeground: false,
                 size: 28,
                 iconSize: 17,
                 action: onTranslate
@@ -568,7 +628,7 @@ private struct OCRWorkspaceView: View {
                 tooltip: "清空文字",
                 accessibilityLabel: "清空识别文字",
                 theme: theme,
-                usesPrimaryForeground: theme.id == .graphite,
+                usesPrimaryForeground: false,
                 size: 28,
                 iconSize: 17,
                 action: model.clear
@@ -582,7 +642,7 @@ private struct OCRWorkspaceView: View {
                 tooltip: "重新框选截图",
                 accessibilityLabel: "重新框选截图并识别文字",
                 theme: theme,
-                usesPrimaryForeground: theme.id == .graphite,
+                usesPrimaryForeground: false,
                 size: 28,
                 iconSize: 17,
                 action: onCapture
@@ -602,8 +662,8 @@ private struct OCRWorkspaceView: View {
     }
 
     private func togglePinned() {
-        isPinned.toggle()
-        onPinChange(isPinned)
+        model.isPinned.toggle()
+        onPinChange(model.isPinned)
     }
 }
 
@@ -766,12 +826,16 @@ private struct OCRTextView: NSViewRepresentable {
         }
 
         @objc private func viewBoundsDidChange() {
+            guard let size = scrollView?.contentView.bounds.size,
+                  size != lastViewportSize else { return }
             scheduleLayoutUpdate()
         }
 
         @objc private func viewFrameDidChange() {
             scheduleLayoutUpdate()
         }
+
+        private var lastViewportSize: NSSize = .zero
 
         private func updateDocumentLayout() {
             guard let scrollView, let textView, let textContainer = textView.textContainer,
@@ -783,6 +847,7 @@ private struct OCRTextView: NSViewRepresentable {
                 scheduleLayoutUpdate()
                 return
             }
+            lastViewportSize = viewportSize
 
             let usableWidth = max(
                 1,
@@ -845,7 +910,6 @@ private struct OCRCopyConfirmationToast: View {
                 .background {
                     Circle()
                         .fill(theme.text.success.color)
-                        .brightness(theme.id == .graphite ? -0.025 : 0)
                 }
 
             Text("拷贝成功")
@@ -885,9 +949,9 @@ private struct OCRCopyButton: View {
             .frame(width: 56, height: 28)
             .background(
                 backgroundColor,
-                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(ThemePressButtonStyle(theme: theme, reduceMotion: reduceMotion))
         .disabled(!isEnabled)
@@ -902,12 +966,7 @@ private struct OCRCopyButton: View {
 
     private var backgroundColor: Color {
         if !isEnabled {
-            return theme.shortcut.fill.color.opacity(theme.id == .graphite ? 0.34 : 0.52)
-        }
-        if theme.id == .graphite {
-            return isHovering
-                ? theme.card.hoverFill.color.opacity(0.72)
-                : theme.shortcut.fill.color.opacity(0.46)
+            return theme.shortcut.fill.color.opacity(0.52)
         }
         return isHovering
             ? theme.card.hoverFill.color.opacity(0.94)
@@ -915,9 +974,8 @@ private struct OCRCopyButton: View {
     }
 
     private var foregroundOpacity: Double {
-        guard isEnabled else { return theme.id == .graphite ? 0.30 : 0.42 }
-        guard theme.id == .graphite else { return 0.86 }
-        return isHovering ? 0.82 : 0.53
+        guard isEnabled else { return 0.42 }
+        return 0.86
     }
 }
 

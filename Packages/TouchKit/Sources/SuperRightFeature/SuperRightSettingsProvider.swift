@@ -304,7 +304,7 @@ private struct TouchSettingsToggleStyle: ToggleStyle {
                 Capsule(style: .continuous)
                     .fill(
                         configuration.isOn
-                            ? Color.accentColor
+                            ? Color(red: 0.20, green: 0.78, blue: 0.35)
                             : Color.primary.opacity(0.14)
                     )
 

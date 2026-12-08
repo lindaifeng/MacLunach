@@ -49,15 +49,15 @@ private final class CoordinatorSearchActions: SearchActionServicing {
 
 @MainActor
 final class SearchCoordinatorTests: XCTestCase {
-    func testPresentationStartsInActionModeWithoutSearchFocus() async throws {
+    func testPresentationStartsInApplicationModeWithSearchFocus() async throws {
         let coordinator = try await makeCoordinator()
         coordinator.query = "stale"
 
         coordinator.prepareForPresentation()
 
-        XCTAssertEqual(coordinator.mode, .actions)
+        XCTAssertEqual(coordinator.mode, .applications)
         XCTAssertEqual(coordinator.query, "")
-        XCTAssertFalse(coordinator.isSearchFieldFocused)
+        XCTAssertTrue(coordinator.isSearchFieldFocused)
         XCTAssertEqual(coordinator.state, .idle)
     }
 
@@ -66,16 +66,16 @@ final class SearchCoordinatorTests: XCTestCase {
         coordinator.prepareForPresentation()
 
         coordinator.advanceMode()
-        XCTAssertEqual(coordinator.mode, .applications)
-        XCTAssertTrue(coordinator.isSearchFieldFocused)
+        XCTAssertEqual(coordinator.mode, .actions)
+        XCTAssertFalse(coordinator.isSearchFieldFocused)
 
         coordinator.advanceMode()
         XCTAssertEqual(coordinator.mode, .files)
         XCTAssertTrue(coordinator.isSearchFieldFocused)
 
         coordinator.advanceMode()
-        XCTAssertEqual(coordinator.mode, .actions)
-        XCTAssertFalse(coordinator.isSearchFieldFocused)
+        XCTAssertEqual(coordinator.mode, .applications)
+        XCTAssertTrue(coordinator.isSearchFieldFocused)
     }
 
     func testFocusedActionModeSearchesProvidedActions() async throws {
@@ -151,6 +151,39 @@ final class SearchCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.state.results.map(\.title), ["Calendar"])
     }
 
+    func testChangingQueryImmediatelyInvalidatesActionResultsBeforeReturn() async throws {
+        var activated: [String] = []
+        let environment = SearchEnvironment(applicationCatalog: ApplicationCatalog(
+            discoverer: CoordinatorApplicationDiscoverer(applications: [])
+        ), fileIndexStore: nil)
+        let coordinator = SearchCoordinator(environment: environment, actionSearch: {
+            [SearchResult(title: $0, kind: .action)]
+        }, actionActivation: { activated.append($0.title) })
+        coordinator.mode = .actions
+        coordinator.query = "旧动作"
+        try await waitUntil { coordinator.state.phase == .results }
+
+        coordinator.query = "新动作"
+        coordinator.activateSelected()
+        XCTAssertEqual(coordinator.state.phase, .searching)
+        XCTAssertNil(coordinator.selectedResult)
+        XCTAssertTrue(activated.isEmpty)
+
+        try await waitUntil { coordinator.state.phase == .results }
+        coordinator.activateSelected()
+        XCTAssertEqual(activated, ["新动作"])
+    }
+
+    func testChangingModeCannotActivatePreviousModesResults() async throws {
+        let coordinator = try await makeCoordinator(applications: [application(id: "finder", name: "Finder")])
+        coordinator.query = "finder"
+        try await waitUntil { coordinator.state.phase == .results }
+        coordinator.mode = .actions
+        coordinator.activateSelected()
+        XCTAssertNil(coordinator.selectedResult)
+        XCTAssertEqual(coordinator.state, .idle)
+    }
+
     func testMovingSelectionWrapsAroundResults() async throws {
         let coordinator = try await makeCoordinator(applications: [
             application(id: "finder", name: "Finder"),
@@ -203,6 +236,27 @@ final class SearchCoordinatorTests: XCTestCase {
 
         try await waitUntil { !actions.revealedURLs.isEmpty }
         XCTAssertEqual(actions.revealedURLs.map(\.path), ["/Applications/Finder.app"])
+    }
+
+    func testFailedFileOpenKeepsExistingFileInIndex() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("existing-note.txt")
+        try Data("保留索引".utf8).write(to: file)
+        let store = try FileIndexStore.temporary()
+        try await store.upsert([FileIndexRecord(path: file.path, rootPath: root.path, contentType: "public.plain-text",
+            size: 1, createdAt: .now, modifiedAt: .now, isDirectory: false)])
+        let actions = CoordinatorSearchActions()
+        actions.shouldFailOpen = true
+        let coordinator = try await makeCoordinator(fileIndexStore: store, actions: actions)
+        coordinator.mode = .files
+        coordinator.query = "existing"
+        try await waitUntil { coordinator.state.phase == .results }
+        coordinator.activateSelected()
+        try await waitUntil { if case .failed = coordinator.state.phase { return true }; return false }
+        let records = try await store.search("existing", limit: 10)
+        XCTAssertEqual(records.map(\.path), [file.path])
     }
 
     func testFailedFileOpenRemovesStalePathFromIndex() async throws {

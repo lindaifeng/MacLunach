@@ -34,12 +34,28 @@ public actor ScreenshotClient {
         let timeoutTask: Task<Void, Never>
     }
 
+    /// 硬失败（连接中断、服务返回失败）达到该次数即熔断。
+    private static let failureThreshold = 3
+    /// 单请求超时单独计数：超时只说明某一次调用慢，不能和连接失效同权。
+    private static let timeoutThreshold = 5
+    /// 熔断后两次半开探测之间的最短间隔，避免每次请求都去打扰尚未恢复的服务。
+    private static let recoveryProbeCooldown: Duration = .seconds(2)
+    private static let recoveryProbeTimeout: Duration = .seconds(2)
+
     private let connectionFactory: ConnectionFactory
     private var connectionRecord: ConnectionRecord?
     private var pendingRequests: [UUID: PendingRequest] = [:]
     private var consecutiveFailures = 0
+    private var consecutiveTimeouts = 0
+    private var lastRecoveryProbeAt: ContinuousClock.Instant?
 
     public private(set) var healthState: ScreenshotClientHealthState = .healthy
+
+    /// 服务是否处于熔断状态。供设置页等处向用户展示，避免功能看似可用却静默失败。
+    public var isIsolated: Bool {
+        if case .isolated = healthState { return true }
+        return false
+    }
 
     public init(connectionFactory: @escaping ConnectionFactory) {
         self.connectionFactory = connectionFactory
@@ -66,6 +82,8 @@ public actor ScreenshotClient {
         }
 
         consecutiveFailures = 0
+        consecutiveTimeouts = 0
+        lastRecoveryProbeAt = nil
         healthState = .healthy
     }
 
@@ -85,6 +103,18 @@ public actor ScreenshotClient {
         return health
     }
 
+    public func recentArtifacts(timeout: Duration = .seconds(10)) async throws -> [ScreenshotArtifact] {
+        let payload = try await perform(action: .recentArtifacts, timeout: timeout)
+        guard case let .recentArtifacts(data) = payload else { throw ScreenshotFeatureError.serviceFailed(message: "最近截图响应无效") }
+        return try JSONDecoder().decode([ScreenshotArtifact].self, from: data)
+    }
+
+    public func freezeSelectionContent(timeout: Duration = .seconds(30)) async throws -> ScreenshotSelectionContent {
+        let payload = try await perform(action: .freezeContent, timeout: timeout)
+        guard case let .availableContent(data) = payload else { throw ScreenshotFeatureError.serviceFailed(message: "冻结截图响应无效") }
+        return try JSONDecoder().decode(ScreenshotSelectionContent.self, from: data)
+    }
+
     public func availableSelectionContent(
         timeout: Duration = .seconds(10)
     ) async throws -> ScreenshotSelectionContent {
@@ -101,6 +131,23 @@ public actor ScreenshotClient {
                 message: "available content decoding failed: \(error)"
             )
         }
+    }
+
+    public func beginContinuousCapture(_ request: ScreenshotContinuousCaptureRequest, timeout: Duration = .seconds(10)) async throws -> ScreenshotContinuousSessionDescriptor {
+        let payload = try await perform(action: .beginContinuous(JSONEncoder().encode(request)), timeout: timeout)
+        guard case let .continuousSession(data) = payload else { throw ScreenshotFeatureError.serviceFailed(message: "连续截图会话响应无效") }
+        return try JSONDecoder().decode(ScreenshotContinuousSessionDescriptor.self, from: data)
+    }
+
+    public func nextContinuousFrame(id: UUID, timeout: Duration = .seconds(2)) async throws -> ScreenshotArtifact {
+        let payload = try await perform(action: .nextContinuous(JSONEncoder().encode(id)), timeout: timeout)
+        guard case let .continuousFrame(data) = payload else { throw ScreenshotFeatureError.serviceFailed(message: "连续截图帧响应无效") }
+        return try JSONDecoder().decode(ScreenshotArtifact.self, from: data)
+    }
+
+    public func endContinuousCapture(id: UUID, timeout: Duration = .seconds(2)) async throws {
+        let payload = try await perform(action: .endContinuous(JSONEncoder().encode(id)), timeout: timeout)
+        guard case .continuousEnded = payload else { throw ScreenshotFeatureError.serviceFailed(message: "连续截图结束响应无效") }
     }
 
     public func capture(
@@ -196,11 +243,13 @@ public actor ScreenshotClient {
     public func exportArtifact(
         _ artifact: ScreenshotArtifact,
         to destinationURL: URL,
+        allowsOverwrite: Bool = false,
         timeout: Duration = .seconds(30)
     ) async throws -> URL {
         let request = ScreenshotArtifactExportRequest(
             artifact: artifact,
-            destinationURL: destinationURL
+            destinationURL: destinationURL,
+            allowsOverwrite: allowsOverwrite
         )
         let requestData: Data
         do {
@@ -403,7 +452,12 @@ public actor ScreenshotClient {
         permitsIsolation: Bool
     ) async throws -> ScreenshotServiceResponsePayload {
         if !permitsIsolation, case .isolated = healthState {
-            throw ScreenshotFeatureError.serviceIsolated
+            // 熔断后的半开探测：冷却窗口过后先用一次最小健康检查尝试恢复。
+            // 没有这一步，熔断状态在生产代码里只能靠进程重启解除。
+            try await recoverFromIsolationIfPossible()
+            if case .isolated = healthState {
+                throw ScreenshotFeatureError.serviceIsolated
+            }
         }
 
         let request = ScreenshotServiceRequest(action: action)
@@ -435,15 +489,36 @@ public actor ScreenshotClient {
 
             let payload = try validatedPayload(from: response, expectedRequestID: request.id)
             try validate(payload: payload, for: action)
-            consecutiveFailures = 0
-            healthState = .healthy
+            recordSuccess()
             return payload
         } catch {
             let featureError = normalize(error)
             if featureError != .cancelled {
-                recordFailure()
+                recordFailure(featureError)
             }
             throw featureError
+        }
+    }
+
+    /// 熔断后的半开探测。成功即恢复健康状态；失败则保持熔断并进入下一个冷却窗口。
+    private func recoverFromIsolationIfPossible() async throws {
+        let clock = ContinuousClock()
+        let now = clock.now
+        if let lastRecoveryProbeAt, lastRecoveryProbeAt.duration(to: now) < Self.recoveryProbeCooldown {
+            return
+        }
+        lastRecoveryProbeAt = now
+        NSLog("ScreenshotService client is isolated; attempting half-open recovery probe")
+        do {
+            _ = try await perform(
+                action: .health,
+                timeout: Self.recoveryProbeTimeout,
+                permitsIsolation: true
+            )
+        } catch let error as ScreenshotFeatureError where error == .cancelled {
+            throw ScreenshotFeatureError.cancelled
+        } catch {
+            // 探测失败说明服务仍未恢复，保持熔断；失败计数由 perform 内部维护。
         }
     }
 
@@ -558,11 +633,10 @@ public actor ScreenshotClient {
         guard let pending = takePending(requestID: requestID, connectionID: connectionID) else {
             return
         }
+        // 只终结这一条超时请求并向服务端发送取消。连接本身保留，否则一次慢采样
+        // 就会把同一连接上所有在途请求（捕获、导出等非幂等请求）一起判死。
         if connectionRecord?.id == connectionID {
-            let connection = connectionRecord?.connection
-            connectionRecord = nil
-            connection?.cancel(requestID: requestID.uuidString)
-            connection?.invalidate()
+            connectionRecord?.connection.cancel(requestID: requestID.uuidString)
         }
         pending.continuation.resume(throwing: ScreenshotFeatureError.serviceTimedOut)
     }
@@ -656,7 +730,9 @@ public actor ScreenshotClient {
                     message: "health returned an unexpected payload"
                 )
             }
-        case ScreenshotServiceAction.availableContent.name:
+        case ScreenshotServiceAction.recentArtifacts.name:
+            guard case .recentArtifacts = payload else { throw ScreenshotFeatureError.serviceFailed(message: "最近截图响应无效") }
+        case ScreenshotServiceAction.availableContent.name, ScreenshotServiceAction.freezeContent.name:
             guard case .availableContent = payload else {
                 throw ScreenshotFeatureError.serviceFailed(
                     message: "availableContent returned an unexpected payload"
@@ -741,11 +817,26 @@ public actor ScreenshotClient {
         return .serviceFailed(message: String(describing: error))
     }
 
-    private func recordFailure() {
-        consecutiveFailures += 1
-        if consecutiveFailures >= 3 {
-            healthState = .isolated(consecutiveFailures: consecutiveFailures)
+    private func recordSuccess() {
+        consecutiveFailures = 0
+        consecutiveTimeouts = 0
+        lastRecoveryProbeAt = nil
+        healthState = .healthy
+    }
+
+    private func recordFailure(_ error: ScreenshotFeatureError) {
+        if error == .serviceTimedOut {
+            // 超时意味着服务还活着、只是这一次慢，单独用更宽松的阈值计数。
+            consecutiveTimeouts += 1
+        } else {
+            consecutiveFailures += 1
         }
+        guard consecutiveFailures >= Self.failureThreshold
+                || consecutiveTimeouts >= Self.timeoutThreshold else { return }
+        if case .isolated = healthState { return }
+        healthState = .isolated(consecutiveFailures: consecutiveFailures)
+        // 新进入熔断状态：允许下一次请求立即发起半开探测。
+        lastRecoveryProbeAt = nil
     }
 }
 

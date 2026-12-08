@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import ClipboardFeature
 import DailyTaskFeature
 import FinderFeature
@@ -12,6 +13,17 @@ import SuperRightFeature
 import TouchCore
 import TouchFeatureAPI
 import TranslationFeature
+
+enum GlobalShortcutDispatchPolicy {
+    /// 只有一念当前在前台且启动器确实可见时，功能快捷键才需要让位给启动器。
+    /// 后台时的 NSPanel 可见状态可能滞后，不能因此吞掉全局快捷键。
+    static func shouldDeferToVisibleLauncher(
+        isApplicationActive: Bool,
+        isLauncherVisible: Bool
+    ) -> Bool {
+        isApplicationActive && isLauncherVisible
+    }
+}
 
 struct FeaturePanelSessionState: Equatable {
     private(set) var openFeatureIDs: [String] = []
@@ -34,6 +46,109 @@ struct FeaturePanelSessionState: Equatable {
 
 }
 
+/// Finder 扩展只创建项目；需要辅助功能权限的名称编辑由主应用完成。
+@MainActor
+final class FinderInlineRenameController {
+    private var pendingTask: Task<Void, Never>?
+
+    func revealAndBeginEditing(_ url: URL) {
+        pendingTask?.cancel()
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+        guard AXIsProcessTrusted() else {
+            NSLog("Finder 自动编辑名称未执行：请在设置 → 权限中启用辅助功能。")
+            return
+        }
+        pendingTask = Task { [weak self] in
+            guard let self,
+                  let finder = NSRunningApplication.runningApplications(
+                    withBundleIdentifier: "com.apple.finder"
+                  ).first else { return }
+            let application = AXUIElementCreateApplication(finder.processIdentifier)
+            AXUIElementSetMessagingTimeout(application, 0.1)
+
+            // reveal 是异步的。等待实际选中目标，不能仅依赖固定延迟后盲发回车。
+            for attempt in 0..<25 {
+                try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled else { return }
+                guard finder.isActive else {
+                    if attempt < 5 { continue }
+                    return
+                }
+                guard let window = elementAttribute(kAXFocusedWindowAttribute, of: application),
+                      let selectedURLs = selectedItemURLs(in: window, matching: url) else { continue }
+                let focusedElement = elementAttribute(kAXFocusedUIElementAttribute, of: application)
+                let role = focusedElement.flatMap { attribute(kAXRoleAttribute, of: $0) as? String }
+                let hasEditableFocus = [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role)
+                guard Self.shouldBeginEditing(
+                    targetURL: url,
+                    selectedURLs: selectedURLs,
+                    hasEditableFocus: hasEditableFocus
+                ) else { return }
+
+                guard let source = CGEventSource(stateID: .privateState),
+                      let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
+                      let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false) else { return }
+                // 只给已确认选中的 Finder 发送一组回车；再次回车会提交并退出编辑。
+                keyDown.postToPid(finder.processIdentifier)
+                keyUp.postToPid(finder.processIdentifier)
+                return
+            }
+            NSLog("Finder 自动编辑名称未执行：等待新建项目选中超时。")
+        }
+    }
+
+    static func shouldBeginEditing(
+        targetURL: URL,
+        selectedURLs: [URL],
+        hasEditableFocus: Bool
+    ) -> Bool {
+        guard !hasEditableFocus, selectedURLs.count == 1 else { return false }
+        return selectedURLs[0].resolvingSymlinksInPath().standardizedFileURL.path
+            == targetURL.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private func selectedItemURLs(in element: AXUIElement, matching targetURL: URL, depth: Int = 0) -> [URL]? {
+        guard depth < 9 else { return nil }
+        let children = attribute(kAXChildrenAttribute, of: element) as? [AXUIElement] ?? []
+        let selectedChildren = attribute(kAXSelectedChildrenAttribute, of: element) as? [AXUIElement]
+            ?? children.filter { attribute(kAXSelectedAttribute, of: $0) as? Bool == true }
+        let urls = Array(Set(selectedChildren.flatMap { itemURLs(in: $0) }))
+        if urls.contains(where: {
+            Self.shouldBeginEditing(targetURL: targetURL, selectedURLs: [$0], hasEditableFocus: false)
+        }) {
+            return urls
+        }
+        for child in children.prefix(200) {
+            if let urls = selectedItemURLs(in: child, matching: targetURL, depth: depth + 1) {
+                return urls
+            }
+        }
+        return nil
+    }
+
+    private func itemURLs(in element: AXUIElement, depth: Int = 0) -> [URL] {
+        guard depth < 5 else { return [] }
+        if let url = attribute(kAXURLAttribute, of: element) as? URL { return [url] }
+        if let value = attribute(kAXURLAttribute, of: element) as? String,
+           let url = URL(string: value), url.isFileURL { return [url] }
+        let children = attribute(kAXChildrenAttribute, of: element) as? [AXUIElement] ?? []
+        return children.prefix(100).flatMap { itemURLs(in: $0, depth: depth + 1) }
+    }
+
+    private func attribute(_ name: String, of element: AXUIElement) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value
+    }
+
+    private func elementAttribute(_ name: String, of element: AXUIElement) -> AXUIElement? {
+        guard let value = attribute(name, of: element), CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        return (value as! AXUIElement)
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var launcherPanelController: LauncherPanelController?
@@ -42,6 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pomodoroPanelController: PomodoroPanelController?
     private var holidayCalendarPanelController: HolidayCalendarPanelController?
     private var markdownPreviewPanelController: MarkdownPreviewPanelController?
+    private var pendingMarkdownFiles: [URL] = []
     private var parserToolsPanelController: ParserToolsPanelController?
     private var dailyTaskPanelController: DailyTaskPanelController?
     private var clipboardPanelController: ClipboardPanelController?
@@ -50,6 +166,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var ocrPanelController: OCRPanelController?
     private var screenshotAnnotationFixtureController: AnnotationEditorController?
     private let themeStore = ThemeStore()
+    private let shortcutFeedback = ShortcutFeedbackPresenter()
+    private var shortcutFailureMessages: [String: String] = [:]
+    private var shortcutFailureNoticeTask: Task<Void, Never>?
     let searchEnvironment = SearchEnvironment.makeForCurrentProcess()
     private(set) var screenshotEnvironment: ScreenshotEnvironment!
     private(set) var featureStore: FeatureAreaStore!
@@ -58,7 +177,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let allDisplaysScreenshotHotKeyController = GlobalHotKeyController(identifier: 3)
     private let colorPickerHotKeyController = GlobalHotKeyController(identifier: 4)
     private var featureHotKeyControllers: [String: GlobalHotKeyController] = [:]
+    private var nextFeatureHotKeyIdentifier: UInt32 = 100
+    /// 后台保活声明：防止隐藏且空闲时进入 App Nap，导致全局快捷键与主线程唤醒被推迟。
+    private var backgroundActivity: NSObjectProtocol?
     private let fileActionRelayHost = FileActionServiceRelayHost()
+    private let finderInlineRenameController = FinderInlineRenameController()
     private var statusItem: NSStatusItem?
     private var fileActionRelayDrainTask: Task<Void, Never>?
     private var moveConflictMonitorTimer: Timer?
@@ -70,9 +193,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dailyTaskRepository: DailyTaskRepository!
     private var ocrRepository: OCRConfigurationRepository!
     private var featurePanelSession = FeaturePanelSessionState()
-    private var suppressLauncherForNextApplicationActivation = false
+    private var startupLauncherPresentationTask: Task<Void, Never>?
     private var priorExternalApplicationPID: Int32?
     private var windowCloseSettlementTask: Task<Void, Never>?
+    private var isClosingFeaturePanelsForDeactivation = false
+    private var activeScreenshotShortcutGeneration: UInt64 = 0
     private var pomodoroCardStatusTimer: Timer?
 
     override init() {
@@ -111,14 +236,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     content: ScreenshotSelectionFixtureContent.make(),
                     outputURL: URL(fileURLWithPath: String(outputPath))
                 ),
-                selectionFactory: {
+                selectionFactory: { preferredDisplayID in
                     SelectionOverlayController(
                         startsWithCommittedSelection: CommandLine.arguments.contains(
                             "--screenshot-selection-preselected"
                         ),
                         automaticallyCompletesOnMouseUp: CommandLine.arguments.contains(
                             "--screenshot-selection-auto-complete"
-                        )
+                        ),
+                        preferredDisplayID: preferredDisplayID
                     )
                 },
                 translationRequestHandler: translationRequestHandler
@@ -222,14 +348,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    private var isTestingEnvironment: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let launchedForFileActionRelay = FileActionServiceRelay.hasPendingRequests
+        GlobalHotKeyController.onExpired = { [weak self] in
+            guard let self else { return }
+            shortcutFeedback.show(message: "快捷键请求已过期，请重新按下。", theme: ThemeRegistry.shared.definition(for: themeStore.theme))
+        }
+        let launchedForFileActionRelay = isTestingEnvironment ? false : FileActionServiceRelay.hasPendingRequests
         let launchedForMoveConflict = (try? MoveConflictRequestStore().loadValid()) != nil
         let usesClipboardFixture = CommandLine.arguments.contains("--show-clipboard-fixture")
         NSApp.setActivationPolicy(.regular)
+        // 全局快捷键与截图必须在后台即时响应：没有这层声明时，隐藏且空闲的一念
+        // 会进入 App Nap，快捷键与主线程唤醒被推迟到用户点击图标为止，
+        // 表现就是「按快捷键半天没反应，点一下应用图标才出现选框」。
+        backgroundActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated],
+            reason: "全局快捷键与截图需要即时响应"
+        )
         installTextEditingMenu()
         installStatusItem()
-        startFileActionRelay()
+        if !isTestingEnvironment {
+            startFileActionRelay()
+        }
         if !isScreenshotSelectionFixture,
            !isScreenshotThumbnailFixture,
            !isScreenshotAnnotationFixture,
@@ -263,7 +407,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         clipboardPanelController = ClipboardPanelController(
             themeStore: themeStore,
-            usesFixtureData: usesClipboardFixture
+            // Markdown 的 UI 验收不访问真实剪贴板历史和用户钥匙串。
+            usesFixtureData: usesClipboardFixture || CommandLine.arguments.contains("--show-markdown"),
+            startsMonitoringImmediately: featureStore.isEnabled(ClipboardFeaturePlugin.id),
+            onCopyAndDismiss: { [weak self] in
+                self?.completeFeaturePanelActionAndRestorePriorApplication(ClipboardFeaturePlugin.id)
+            }
         ) { [weak self] in
             self?.closeFeaturePanelSession(ClipboardFeaturePlugin.id)
         }
@@ -272,6 +421,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             themeStore: themeStore,
             onPresented: { [weak self] in
                 self?.beginFeaturePanelPresentation(TranslationFeaturePlugin.id)
+            },
+            onCancelCapture: { [weak self] in
+                self?.cancelFeatureCaptureSession(TranslationFeaturePlugin.id)
             },
             onClose: { [weak self] in
                 self?.closeFeaturePanelSession(TranslationFeaturePlugin.id)
@@ -296,6 +448,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onPresented: { [weak self] in
                 self?.beginFeaturePanelPresentation(OCRFeaturePlugin.id)
+            },
+            onCancelCapture: { [weak self] in
+                self?.cancelFeatureCaptureSession(OCRFeaturePlugin.id)
             },
             onClose: { [weak self] in
                 self?.closeFeaturePanelSession(OCRFeaturePlugin.id)
@@ -325,8 +480,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onResolve: { [weak self] request, resolution in
                 self?.resolveMoveConflict(request, resolution: resolution)
             },
-            onCancel: { _ in
+            onCancel: { [weak self] _ in
                 try? MoveConflictResolutionService.cancel()
+                self?.settleAfterTouchWindowClosed()
             }
         )
         NotificationCenter.default.addObserver(
@@ -339,6 +495,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self,
             selector: #selector(handlePresentFeaturePanel(_:)),
             name: .presentTouchFeaturePanel,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleTouchScreenshotDidComplete),
+            name: .touchScreenshotDidComplete,
             object: nil
         )
         NotificationCenter.default.addObserver(
@@ -559,6 +721,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor [weak self] in
                 self?.presentFeaturePanel(HolidayCalendarFeaturePlugin.id)
             }
+        } else if !pendingMarkdownFiles.isEmpty {
+            let files = pendingMarkdownFiles
+            pendingMarkdownFiles = []
+            openMarkdownFiles(files)
         } else if CommandLine.arguments.contains("--show-markdown") {
             Task { @MainActor [weak self] in
                 self?.presentFeaturePanel(MarkdownPreviewFeaturePlugin.id)
@@ -573,8 +739,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Finder 动作的后台唤起不抢焦点，也不弹出启动器。
             NSApp.hide(nil)
         } else {
-            Task { @MainActor [weak self] in
-                self?.showLauncherForExplicitUserRequest()
+            startupLauncherPresentationTask = Task { @MainActor [weak self] in
+                await Task.yield()
+                guard !Task.isCancelled, let self else { return }
+                self.startupLauncherPresentationTask = nil
+                guard self.markdownPreviewPanelController?.sessionWindow.isVisible != true else { return }
+                self.showLauncherForExplicitUserRequest()
             }
         }
         guard !isScreenshotSelectionFixture,
@@ -696,6 +866,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func application(_ sender: NSApplication, openFiles filenames: [String]) {
+        let files = filenames.map { URL(fileURLWithPath: $0) }
+        guard !files.isEmpty, files.allSatisfy(MarkdownDocuments.accepts) else {
+            sender.reply(toOpenOrPrint: .failure)
+            return
+        }
+        startupLauncherPresentationTask?.cancel()
+        startupLauncherPresentationTask = nil
+        if markdownPreviewPanelController == nil {
+            pendingMarkdownFiles = files
+        } else {
+            openMarkdownFiles(files)
+        }
+        sender.reply(toOpenOrPrint: .success)
+    }
+
+    private func openMarkdownFiles(_ files: [URL]) {
+        guard let file = files.first, let controller = markdownPreviewPanelController else { return }
+        beginFeaturePanelPresentation(MarkdownPreviewFeaturePlugin.id)
+        controller.show()
+        _ = controller.loadDocument(at: file)
+        if files.count > 1 {
+            controller.showStatus("已打开第一个文档；请逐个打开其他 Markdown 文件。")
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let controller = markdownPreviewPanelController, controller.hasUnsavedChanges else { return .terminateNow }
+        controller.confirmApplicationTermination { shouldTerminate in
+            Task { @MainActor in sender.reply(toApplicationShouldTerminate: shouldTerminate) }
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         globalHotKeyController.stop()
         unregisterScreenshotShortcuts()
@@ -705,9 +909,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { [screenshotEnvironment] in
             await screenshotEnvironment?.coordinator.deactivate()
         }
+        if let backgroundActivity {
+            ProcessInfo.processInfo.endActivity(backgroundActivity)
+            self.backgroundActivity = nil
+        }
         NotificationCenter.default.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
+        FileActionServiceRelay.setInProcessAttentionHandler(nil)
         fileActionRelayDrainTask?.cancel()
+        startupLauncherPresentationTask?.cancel()
         moveConflictMonitorTimer?.invalidate()
         pomodoroCardStatusTimer?.invalidate()
     }
@@ -718,6 +928,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) -> Bool {
         if FileActionServiceRelay.hasPendingRequests {
             drainFileActionRelay()
+            return false
+        }
+        if (try? MoveConflictRequestStore().loadValid()) != nil {
+            presentPendingMoveConflictIfNeeded()
             return false
         }
         settingsWindowController?.window?.orderOut(nil)
@@ -732,17 +946,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         pomodoroPanelController?.synchronizeClock()
-        if suppressLauncherForNextApplicationActivation {
-            suppressLauncherForNextApplicationActivation = false
-            return
-        }
-        guard launcherPanelController?.isVisible != true,
-              settingsWindowController?.window?.isVisible != true,
-              !hasVisibleFeaturePanel else { return }
-        showLauncherForExplicitUserRequest()
+        // 系统激活也来自截图遮罩、权限窗口和异步窗口切换，不能当成用户呼出。
+        // 启动器只由启动、Dock/菜单栏或启动器快捷键的明确入口显示。
     }
 
     private func startFileActionRelay() {
+        // 主应用自己发起的中继请求不会被 DistributedNotification 送回本进程，
+        // 注册进程内钩子让这类自请求直接触发 drain，而不是白等满超时。
+        FileActionServiceRelay.setInProcessAttentionHandler { [weak self] in
+            Task { @MainActor in
+                self?.handleFileActionRelayRequest()
+            }
+        }
         DistributedNotificationCenter.default().addObserver(
             self,
             selector: #selector(handleFileActionRelayRequest),
@@ -772,7 +987,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard fileActionRelayDrainTask == nil else { return }
         fileActionRelayDrainTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await fileActionRelayHost.drainPendingRequests()
+            let createdItems = await fileActionRelayHost.drainPendingRequests()
+            for url in createdItems {
+                finderInlineRenameController.revealAndBeginEditing(url)
+            }
             fileActionRelayDrainTask = nil
             if FileActionServiceRelay.hasPendingRequests {
                 drainFileActionRelay()
@@ -782,13 +1000,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func presentPendingMoveConflictIfNeeded() {
         do {
-            guard let request = try MoveConflictRequestStore().loadValid() else { return }
+            guard let request = try MoveConflictRequestStore().loadValid() else {
+                if moveConflictWindowController?.isVisible == true {
+                    moveConflictWindowController?.dismiss()
+                    settleAfterTouchWindowClosed()
+                }
+                return
+            }
             guard moveConflictWindowController?.isPresentingConflict(id: request.id) != true else {
                 return
             }
+            recordPriorExternalApplicationIfNeeded()
             moveConflictWindowController?.show(request)
         } catch {
             try? MoveConflictRequestStore().clear()
+            if moveConflictWindowController?.isVisible == true {
+                moveConflictWindowController?.dismiss()
+                settleAfterTouchWindowClosed()
+            }
         }
     }
 
@@ -800,10 +1029,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 _ = try await MoveConflictResolutionService.resolve(request, resolution: resolution)
                 self?.moveConflictWindowController?.dismiss()
+                self?.settleAfterTouchWindowClosed()
             } catch MoveConflictResolutionError.clipboardStateChanged {
                 self?.moveConflictWindowController?.show(
                     request,
                     errorMessage: "剪切状态已变更，请回到 Finder 重新执行剪切。"
+                )
+            } catch MoveConflictResolutionError.conflictRequestChanged {
+                self?.moveConflictWindowController?.show(
+                    request,
+                    errorMessage: "剪切请求已被替换或改写，已拒绝执行，请回到 Finder 重新剪切。"
                 )
             } catch {
                 self?.moveConflictWindowController?.show(
@@ -835,24 +1070,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         beginFeaturePanelPresentation(PomodoroFeaturePlugin.id)
         updateFeaturePanelStatus(for: PomodoroFeaturePlugin.id)
         NSApp.requestUserAttention(.criticalRequest)
-        suppressLauncherForNextApplicationActivation = !NSApp.isActive
         _ = restoreFeaturePanel(
             PomodoroFeaturePlugin.id,
             restoresMiniaturizedWindow: true
         )
     }
 
-    private func presentFeaturePanel(_ featureID: String) {
+    private func presentFeaturePanel(_ featureID: String, triggerDisplayID: UInt32? = nil) {
         if featureID == TranslationFeaturePlugin.id {
             guard let translationPanelController else { return }
             launcherPanelController?.hide()
-            translationPanelController.show()
+            translationPanelController.show(triggerDisplayID: triggerDisplayID)
             return
         }
         if featureID == OCRFeaturePlugin.id {
             guard let ocrPanelController else { return }
             launcherPanelController?.hide()
-            ocrPanelController.show()
+            ocrPanelController.show(triggerDisplayID: triggerDisplayID)
             return
         }
 
@@ -885,7 +1119,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         featurePanelSession.close(featureID)
         featureStore.setPanelPresence(nil, for: featureID)
         featureStore.setPanelStatusText(nil, for: featureID)
+        guard !isClosingFeaturePanelsForDeactivation, NSApp.isActive else { return }
+        settleAfterFeaturePanelClosed()
+    }
+
+    private func completeFeaturePanelActionAndRestorePriorApplication(_ featureID: String) {
+        featurePanelSession.close(featureID)
+        featureStore.setPanelPresence(nil, for: featureID)
+        featureStore.setPanelStatusText(nil, for: featureID)
         settleAfterTouchWindowClosed()
+    }
+
+    private func cancelFeatureCaptureSession(_ featureID: String) {
+        featurePanelSession.close(featureID)
+        featureStore.setPanelPresence(nil, for: featureID)
+        featureStore.setPanelStatusText(nil, for: featureID)
+        guard !screenshotEnvironment.coordinator.isCaptureActive else { return }
+        hideTouchAndRestorePriorApplication()
+    }
+
+    @objc private func handleTouchScreenshotDidComplete() {
+        guard !screenshotEnvironment.coordinator.hasVisibleCaptureFeedback,
+              !screenshotEnvironment.coordinator.isCaptureActive,
+              !hasVisibleFeaturePanel else { return }
+        hideTouchAndRestorePriorApplication()
+    }
+
+    private func settleAfterFeaturePanelClosed() {
+        windowCloseSettlementTask?.cancel()
+        windowCloseSettlementTask = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self, !Task.isCancelled else { return }
+            self.windowCloseSettlementTask = nil
+            guard NSApp.isActive,
+                  self.launcherPanelController?.isVisible != true,
+                  self.settingsWindowController?.window?.isVisible != true,
+                  !self.hasVisibleFeaturePanel else { return }
+            if let keyWindow = NSApp.keyWindow, keyWindow.isVisible {
+                return
+            }
+            self.showLauncherForExplicitUserRequest()
+        }
     }
 
     private func featurePanelController(
@@ -937,10 +1211,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let featureID = featureID(for: NSApp.keyWindow) {
             featurePanelSession.promote(featureID)
         }
+        isClosingFeaturePanelsForDeactivation = true
+        defer { isClosingFeaturePanelsForDeactivation = false }
         for featureID in featurePanelSession.openFeatureIDs {
             guard let controller = featurePanelController(for: featureID),
-                  !controller.remainsVisibleWhenApplicationIsInactive else { continue }
-            controller.sessionWindow.orderOut(nil)
+                  !controller.remainsVisibleWhenApplicationIsInactive,
+                  !controller.sessionWindow.isMiniaturized else { continue }
+            if controller.closesWhenApplicationIsInactive {
+                controller.sessionWindow.close()
+            } else {
+                controller.sessionWindow.orderOut(nil)
+            }
         }
     }
 
@@ -1034,11 +1315,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func hideTouchAndRestorePriorApplication() {
+        guard !screenshotEnvironment.coordinator.isCaptureActive else { return }
         let priorApplication = priorExternalApplicationPID.flatMap(NSRunningApplication.init(processIdentifier:))
         priorExternalApplicationPID = nil
         if let priorApplication, !priorApplication.isTerminated {
-            _ = priorApplication.activate(options: [])
-        } else {
+            if !priorApplication.activate(options: []),
+               !screenshotEnvironment.coordinator.hasVisibleFloatingSurfaces {
+                NSApp.hide(nil)
+            }
+        } else if !screenshotEnvironment.coordinator.hasVisibleFloatingSurfaces {
             NSApp.hide(nil)
         }
     }
@@ -1090,23 +1375,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleFeatureGlobalShortcutsDidChange() {
         registerFeatureGlobalShortcuts()
+        syncClipboardMonitoringLifecycle()
+    }
+
+    private func syncClipboardMonitoringLifecycle() {
+        guard let clipboardPanelController else { return }
+        if featureStore.isEnabled(ClipboardFeaturePlugin.id) {
+            clipboardPanelController.startMonitoring()
+        } else {
+            clipboardPanelController.stopMonitoring()
+            if clipboardPanelController.sessionWindow.isVisible {
+                clipboardPanelController.sessionWindow.orderOut(nil)
+                featurePanelSession.close(ClipboardFeaturePlugin.id)
+            }
+        }
+    }
+
+    private func showShortcutRegistrationFailure(_ message: String, id: String, destination: TouchSettingsDestination) {
+        guard shortcutFailureMessages[id] != message else { return }
+        shortcutFailureMessages[id] = message
+        shortcutFailureNoticeTask?.cancel()
+        shortcutFailureNoticeTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            guard let self else { return }
+            let count = shortcutFailureMessages.count
+            let text = count == 1 ? message : "有 \(count) 个快捷键未能启用，请在设置中检查并更换组合键。"
+            shortcutFeedback.show(message: text, theme: ThemeRegistry.shared.definition(for: themeStore.theme)) { [weak self] in
+                self?.showSettings(destination: count == 1 ? destination : .init(section: .featureArea))
+            }
+        }
     }
 
     private func registerLauncherShortcut() {
+        let shortcut = LauncherShortcutPreferences.load()
         do {
-            try globalHotKeyController.start(shortcut: LauncherShortcutPreferences.load()) { [weak self] in
-                self?.handleLauncherHotKey()
+            try globalHotKeyController.start(shortcut: shortcut) {
+                [weak self] triggerDisplayID in
+                self?.handleLauncherHotKey(triggerDisplayID: triggerDisplayID)
             }
+            featureStore.setLauncherShortcutRegistrationError(nil)
+            shortcutFailureMessages.removeValue(forKey: "launcher")
         } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            if let previous = globalHotKeyController.registeredShortcut {
+                LauncherShortcutPreferences.save(previous, notifies: false)
+            }
+            featureStore.setLauncherShortcutRegistrationError(message)
+            showShortcutRegistrationFailure(message, id: "launcher", destination: .init(section: .general))
             NSLog("Unable to register Touch launcher shortcut: %@", error.localizedDescription)
         }
     }
 
     private func registerFeatureGlobalShortcuts() {
-        featureHotKeyControllers.values.forEach { $0.stop() }
-        featureHotKeyControllers.removeAll()
+        let enabledIDs = Set(featureStore.plugins.compactMap { plugin -> String? in
+            let id = plugin.manifest.id
+            return featureStore.isEnabled(id) && featureStore.globalShortcut(for: id) != nil ? id : nil
+        })
+        for id in Array(featureHotKeyControllers.keys) where !enabledIDs.contains(id) {
+            featureHotKeyControllers.removeValue(forKey: id)?.stop()
+        }
 
-        for (offset, plugin) in featureStore.plugins.enumerated() {
+        for plugin in featureStore.plugins {
             let featureID = plugin.manifest.id
             featureStore.setGlobalShortcutRegistrationError(nil, for: featureID)
             guard featureStore.isEnabled(featureID),
@@ -1114,17 +1443,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 continue
             }
 
-            let controller = GlobalHotKeyController(identifier: UInt32(100 + offset))
+            let controller: GlobalHotKeyController
+            if let existing = featureHotKeyControllers[featureID] {
+                controller = existing
+            } else {
+                controller = GlobalHotKeyController(identifier: nextFeatureHotKeyIdentifier)
+                nextFeatureHotKeyIdentifier += 1
+            }
             do {
-                try controller.start(shortcut: shortcut) { [weak self] in
-                    self?.performGlobalFeatureShortcut(featureID)
+                try controller.start(shortcut: shortcut) {
+                    [weak self] triggerDisplayID in
+                    self?.performGlobalFeatureShortcut(
+                        featureID,
+                        triggerDisplayID: triggerDisplayID
+                    )
                 }
                 featureHotKeyControllers[featureID] = controller
+                shortcutFailureMessages.removeValue(forKey: featureID)
             } catch {
+                if let previous = controller.registeredShortcut {
+                    featureStore.restoreGlobalShortcut(previous, for: featureID)
+                }
+                let message = (error as? LocalizedError)?.errorDescription ?? "该组合键已被系统或其他应用占用，请换一个快捷键"
                 featureStore.setGlobalShortcutRegistrationError(
-                    "该组合键已被系统或其他应用占用，请换一个快捷键",
+                    message,
                     for: featureID
                 )
+                showShortcutRegistrationFailure(message, id: featureID, destination: .init(section: .featureArea, featureID: featureID))
                 NSLog(
                     "Unable to register global shortcut for %@: %@",
                     featureID,
@@ -1134,60 +1479,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Carbon 全局快捷键在应用处于后台时也会送达，但截图选区和功能面板需要
-    /// 前台的事件循环才能立刻接收键鼠事件。先激活本应用，再统一派发功能，
-    /// 不经过启动器面板，避免用户需要额外点击一次“一念”。
-    private func performGlobalFeatureShortcut(_ featureID: String) {
-        // 启动器拥有自己的单键交互；显示期间必须忽略所有功能全局快捷键，
-        // 防止 Option + 键与卡片键位产生重复或意外执行。
-        guard launcherPanelController?.isVisible != true else { return }
+    /// Carbon 全局快捷键在应用处于后台时也会送达。这里先派发功能，不提前
+    /// 激活应用；需要窗口的功能会在目标窗口进入可见层级后自行激活，避免
+    /// WindowServer 在两者之间短暂恢复启动器。Finder 等无窗口功能则完全
+    /// 不应激活主应用。
+    private func performGlobalFeatureShortcut(
+        _ featureID: String,
+        triggerDisplayID: UInt32?
+    ) {
+        cancelStartupLauncherPresentation()
+        cancelWindowCloseSettlement()
+        // 无论启动器当前是否可见，全局快捷键都应立即响应：
+        // 先隐藏启动器，再无缝派发目标功能，绝不丢弃用户的快捷键操作
+        launcherPanelController?.hide()
         recordPriorExternalApplicationIfNeeded()
-        if featureID == FeatureConfigurationStore.screenshotID {
-            performGlobalScreenshotShortcut(.captureDefaultMode)
-            return
-        }
-        if !NSApp.isActive {
-            suppressLauncherForNextApplicationActivation = true
-            activateApplicationForFeaturePanel()
-        }
-        Task { @MainActor [weak self] in
-            await self?.featureStore.perform(featureID)
+
+        TouchScreenPlacement.$hotKeyDisplayID.withValue(triggerDisplayID) {
+            if featureID == FeatureConfigurationStore.screenshotID {
+                performGlobalScreenshotShortcut(
+                    .captureDefaultMode,
+                    triggerDisplayID: triggerDisplayID
+                )
+                return
+            }
+
+            guard featureStore.isEnabled(featureID) else {
+                showSettings(destination: TouchSettingsDestination(section: .featureArea, featureID: featureID))
+                return
+            }
+
+            // 高频屏幕工作区（划词翻译、离线 OCR）直接唤起工作台，消除多层异步 Task 与超时 TaskGroup 带来的卡顿
+            if featureID == TranslationFeaturePlugin.id || featureID == OCRFeaturePlugin.id {
+                activeScreenshotShortcutGeneration &+= 1
+                screenshotEnvironment.coordinator.prepareForGlobalShortcut()
+                presentFeaturePanel(featureID, triggerDisplayID: triggerDisplayID)
+                return
+            }
+
+            Task { @MainActor [weak self] in
+                await TouchScreenPlacement.$hotKeyDisplayID.withValue(triggerDisplayID) {
+                    await self?.featureStore.perform(featureID)
+                }
+            }
         }
     }
 
-    private func performGlobalScreenshotShortcut(_ action: ScreenshotPluginAction) {
-        guard launcherPanelController?.isVisible != true else { return }
+    private func performGlobalScreenshotShortcut(
+        _ action: ScreenshotPluginAction,
+        triggerDisplayID: UInt32?
+    ) {
+        cancelStartupLauncherPresentation()
+        cancelWindowCloseSettlement()
+        launcherPanelController?.hide()
         recordPriorExternalApplicationIfNeeded()
-        if !NSApp.isActive {
-            suppressLauncherForNextApplicationActivation = true
-            activateApplicationForFeaturePanel()
+        TouchScreenPlacement.$hotKeyDisplayID.withValue(triggerDisplayID) {
+            performScreenshot(action, triggerDisplayID: triggerDisplayID)
         }
-        performScreenshot(action)
     }
 
     private func registerScreenshotShortcuts() {
-        unregisterScreenshotShortcuts()
         if let shortcut = featureStore.configurations.screenshot.modeShortcuts[.allDisplays],
            !shortcut.modifiers.isEmpty {
             do {
-                try allDisplaysScreenshotHotKeyController.start(shortcut: shortcut) { [weak self] in
-                    self?.performGlobalScreenshotShortcut(.captureAllDisplays)
+                try allDisplaysScreenshotHotKeyController.start(shortcut: shortcut) {
+                    [weak self] triggerDisplayID in
+                    self?.performGlobalScreenshotShortcut(
+                        .captureAllDisplays,
+                        triggerDisplayID: triggerDisplayID
+                    )
                 }
+                featureStore.setScreenshotShortcutRegistrationError(nil, for: .allDisplays)
             } catch {
+                if let previous = allDisplaysScreenshotHotKeyController.registeredShortcut {
+                    featureStore.restoreScreenshotShortcut(previous, for: .allDisplays)
+                }
+                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                featureStore.setScreenshotShortcutRegistrationError(message, for: .allDisplays)
+                showShortcutRegistrationFailure(message, id: "screenshot.allDisplays", destination: .init(section: .featureArea, featureID: "me.touch.screenshot"))
                 NSLog("Unable to register all-displays screenshot shortcut: %@", error.localizedDescription)
             }
-        }
+        } else { allDisplaysScreenshotHotKeyController.stop() }
 
         if let shortcut = featureStore.configurations.screenshot.modeShortcuts[.colorPicker],
            !shortcut.modifiers.isEmpty {
             do {
-                try colorPickerHotKeyController.start(shortcut: shortcut) { [weak self] in
-                    self?.performGlobalScreenshotShortcut(.pickColor)
+                try colorPickerHotKeyController.start(shortcut: shortcut) {
+                    [weak self] triggerDisplayID in
+                    self?.performGlobalScreenshotShortcut(
+                        .pickColor,
+                        triggerDisplayID: triggerDisplayID
+                    )
                 }
+                featureStore.setScreenshotShortcutRegistrationError(nil, for: .colorPicker)
             } catch {
+                if let previous = colorPickerHotKeyController.registeredShortcut {
+                    featureStore.restoreScreenshotShortcut(previous, for: .colorPicker)
+                }
+                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                featureStore.setScreenshotShortcutRegistrationError(message, for: .colorPicker)
+                showShortcutRegistrationFailure(message, id: "screenshot.colorPicker", destination: .init(section: .featureArea, featureID: "me.touch.screenshot"))
                 NSLog("Unable to register color-picker shortcut: %@", error.localizedDescription)
             }
-        }
+        } else { colorPickerHotKeyController.stop() }
     }
 
     private func unregisterScreenshotShortcuts() {
@@ -1196,30 +1589,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         colorPickerHotKeyController.stop()
     }
 
-    private func performScreenshot(_ action: ScreenshotPluginAction) {
+    private func performScreenshot(
+        _ action: ScreenshotPluginAction,
+        triggerDisplayID: UInt32?
+    ) {
+        activeScreenshotShortcutGeneration &+= 1
+        let generation = activeScreenshotShortcutGeneration
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let result = try await screenshotEnvironment.coordinator.route(action)
-                if case .requiresSetup = result {
+            guard let self, self.activeScreenshotShortcutGeneration == generation else { return }
+            await TouchScreenPlacement.$hotKeyDisplayID.withValue(triggerDisplayID) {
+                do {
+                    screenshotEnvironment.coordinator.prepareForGlobalShortcut()
+                    let result = try await screenshotEnvironment.coordinator.route(action)
+                    guard self.activeScreenshotShortcutGeneration == generation else { return }
+                    if case .requiresSetup = result {
+                        showSettings(section: .permissions)
+                    } else if !screenshotEnvironment.coordinator.hasVisibleCaptureFeedback,
+                              !screenshotEnvironment.coordinator.isCaptureActive,
+                              !self.hasVisibleFeaturePanel {
+                        hideTouchAndRestorePriorApplication()
+                    }
+                } catch ScreenshotCoordinatorError.busy {
+                    NSSound.beep()
+                } catch let error as ScreenshotFeatureError where error == .permissionDenied {
+                    guard self.activeScreenshotShortcutGeneration == generation else { return }
+                    NSLog("Screenshot shortcut permission denied: %@", error.localizedDescription)
                     showSettings(section: .permissions)
-                } else {
-                    settleAfterTouchWindowClosed()
-                }
-            } catch ScreenshotCoordinatorError.busy {
-                NSSound.beep()
-            } catch {
-                NSLog("Screenshot shortcut action failed: %@", error.localizedDescription)
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = "截图未完成"
-                alert.informativeText = "\(error.localizedDescription)\n\n请检查屏幕录制权限或稍后重试。"
-                alert.addButton(withTitle: "打开权限设置")
-                alert.addButton(withTitle: "取消")
-                if alert.runModal() == .alertFirstButtonReturn {
-                    showSettings(section: .permissions)
-                } else {
-                    settleAfterTouchWindowClosed()
+                } catch {
+                    guard self.activeScreenshotShortcutGeneration == generation else { return }
+                    NSLog("Screenshot shortcut action failed: %@", error.localizedDescription)
+                    TouchFeedbackHUD.shared.show(
+                        symbolName: "exclamationmark.triangle.fill",
+                        symbolColor: ScreenshotChromePalette.hudWarn,
+                        message: ScreenshotRecognitionErrorMessage.text(for: error),
+                        duration: 2.2
+                    )
+                    if !screenshotEnvironment.coordinator.isCaptureActive {
+                        hideTouchAndRestorePriorApplication()
+                    }
                 }
             }
         }
@@ -1234,13 +1641,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindowController?.show(destination: destination)
     }
 
-    private func handleLauncherHotKey() {
-        if launcherPanelController?.isVisible == true {
-            launcherPanelController?.hide()
-            settleAfterTouchWindowClosed()
-        } else {
-            settingsWindowController?.window?.orderOut(nil)
-            showLauncherForExplicitUserRequest()
+    private func handleLauncherHotKey(triggerDisplayID: UInt32? = nil) {
+        cancelStartupLauncherPresentation()
+        // 应用在后台时，面板的 isVisible 可能尚未随系统隐藏同步；此时快捷键
+        // 必须唤回启动器，不能把第一次按键误解为“隐藏”。
+        TouchScreenPlacement.$hotKeyDisplayID.withValue(triggerDisplayID) {
+            if GlobalShortcutDispatchPolicy.shouldDeferToVisibleLauncher(
+                isApplicationActive: NSApp.isActive,
+                isLauncherVisible: launcherPanelController?.isVisible == true
+            ) {
+                launcherPanelController?.hide()
+                settleAfterTouchWindowClosed()
+            } else {
+                settingsWindowController?.window?.orderOut(nil)
+                showLauncherForExplicitUserRequest()
+            }
         }
+    }
+
+    private func cancelStartupLauncherPresentation() {
+        startupLauncherPresentationTask?.cancel()
+        startupLauncherPresentationTask = nil
+    }
+
+    private func cancelWindowCloseSettlement() {
+        windowCloseSettlementTask?.cancel()
+        windowCloseSettlementTask = nil
     }
 }

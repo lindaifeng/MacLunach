@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 public enum ScreenshotCaptureMode: String, Codable, CaseIterable, Hashable, Sendable {
@@ -81,32 +82,73 @@ public struct ScreenshotWindowDescriptor: Codable, Equatable, Sendable, Identifi
     public var title: String?
     public var frame: ScreenshotRect
     public var isOnScreen: Bool
+    /// ScreenCaptureKit 返回的窗口数组从前到后排列；数值越大越靠前。
+    /// 不能依赖数组下标判断遮挡关系，列表可能被调用方裁剪或重排。
+    public var windowLayer: Int
 
     public init(
         id: UInt32,
         ownerBundleIdentifier: String?,
         title: String?,
         frame: ScreenshotRect,
-        isOnScreen: Bool
+        isOnScreen: Bool,
+        windowLayer: Int = 0
     ) {
         self.id = id
         self.ownerBundleIdentifier = ownerBundleIdentifier
         self.title = title
         self.frame = frame
         self.isOnScreen = isOnScreen
+        self.windowLayer = windowLayer
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, ownerBundleIdentifier, title, frame, isOnScreen, windowLayer
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UInt32.self, forKey: .id)
+        ownerBundleIdentifier = try container.decodeIfPresent(String.self, forKey: .ownerBundleIdentifier)
+        title = try container.decodeIfPresent(String.self, forKey: .title)
+        frame = try container.decode(ScreenshotRect.self, forKey: .frame)
+        isOnScreen = try container.decode(Bool.self, forKey: .isOnScreen)
+        windowLayer = try container.decodeIfPresent(Int.self, forKey: .windowLayer) ?? 0
     }
 }
 
 public struct ScreenshotSelectionContent: Codable, Equatable, Sendable {
+    /// 准备提示不参与冻结原帧，也不能成为窗口吸附候选。
+    public static let preparationWindowTitle = "screenshot.capture.preparing"
+
     public var displays: [ScreenshotDisplayDescriptor]
     public var windows: [ScreenshotWindowDescriptor]
+    public var frozenArtifacts: [ScreenshotArtifact]
 
     public init(
         displays: [ScreenshotDisplayDescriptor],
-        windows: [ScreenshotWindowDescriptor]
+        windows: [ScreenshotWindowDescriptor],
+        frozenArtifacts: [ScreenshotArtifact] = []
     ) {
         self.displays = displays
         self.windows = windows
+        self.frozenArtifacts = frozenArtifacts
+    }
+
+    /// 冻结窗口选区保留屏幕上可见的阴影边缘；预览、裁剪和钉图共用这个矩形。
+    public func windowSelectionRect(id: UInt32, shadow: ScreenshotWindowShadow) -> ScreenshotRect? {
+        guard let window = windows.first(where: { $0.id == id && $0.isOnScreen }) else { return nil }
+        let padding: Double = !frozenArtifacts.isEmpty && shadow == .included ? 20 : 0
+        return .init(x: window.frame.x - padding, y: window.frame.y - padding,
+            width: window.frame.width + padding * 2, height: window.frame.height + padding * 2)
+    }
+
+    private enum CodingKeys: String, CodingKey { case displays, windows, frozenArtifacts }
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        displays = try c.decode([ScreenshotDisplayDescriptor].self, forKey: .displays)
+        windows = try c.decode([ScreenshotWindowDescriptor].self, forKey: .windows)
+        frozenArtifacts = try c.decodeIfPresent([ScreenshotArtifact].self, forKey: .frozenArtifacts) ?? []
     }
 }
 
@@ -127,6 +169,7 @@ public struct ScreenshotCaptureRequest: Codable, Equatable, Sendable, Identifiab
     public var output: ScreenshotOutputOptions
     public var annotations: [ScreenshotAnnotation]
     public var history: ScreenshotHistoryConfiguration
+    public var frozenContent: ScreenshotSelectionContent?
 
     public init(
         id: UUID = UUID(),
@@ -136,7 +179,8 @@ public struct ScreenshotCaptureRequest: Codable, Equatable, Sendable, Identifiab
         windowShadow: ScreenshotWindowShadow = .included,
         output: ScreenshotOutputOptions = .init(),
         annotations: [ScreenshotAnnotation] = [],
-        history: ScreenshotHistoryConfiguration = .init()
+        history: ScreenshotHistoryConfiguration = .init(),
+        frozenContent: ScreenshotSelectionContent? = nil
     ) {
         self.id = id
         self.mode = mode
@@ -146,14 +190,16 @@ public struct ScreenshotCaptureRequest: Codable, Equatable, Sendable, Identifiab
         self.output = output
         self.annotations = annotations
         self.history = history
+        self.frozenContent = frozenContent
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, mode, delay, target, windowShadow, output, annotations, history
+        case id, mode, delay, target, windowShadow, output, annotations, history, frozenContent
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        frozenContent = try container.decodeIfPresent(ScreenshotSelectionContent.self, forKey: .frozenContent)
         id = try container.decode(UUID.self, forKey: .id)
         mode = try container.decode(ScreenshotCaptureMode.self, forKey: .mode)
         delay = try container.decodeIfPresent(ScreenshotCaptureDelay.self, forKey: .delay) ?? .none
@@ -251,4 +297,59 @@ public enum ScreenshotFeatureError: Error, Codable, Equatable, Sendable {
     case unsupportedAction(action: String)
     case serviceFailed(message: String)
     case serviceIsolated
+}
+
+public struct ScreenshotContinuousCaptureRequest: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let target: ScreenshotCaptureTarget
+    public let windowShadow: ScreenshotWindowShadow
+    public let maximumPixelDimension: Int?
+    public init(id: UUID = UUID(), target: ScreenshotCaptureTarget, windowShadow: ScreenshotWindowShadow = .excluded, maximumPixelDimension: Int? = nil) {
+        self.id = id; self.target = target; self.windowShadow = windowShadow; self.maximumPixelDimension = maximumPixelDimension
+    }
+}
+
+public struct ScreenshotContinuousSessionDescriptor: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let pointFrame: ScreenshotRect
+    public let pixelScale: Double
+    public let displays: [ScreenshotDisplayDescriptor]
+    public init(id: UUID, pointFrame: ScreenshotRect, pixelScale: Double, displays: [ScreenshotDisplayDescriptor]) {
+        self.id = id; self.pointFrame = pointFrame; self.pixelScale = pixelScale; self.displays = displays
+    }
+}
+
+public enum ScreenshotCapturePixelGeometry {
+    public static func alignedLocalRect(
+        _ requestedRect: CGRect,
+        displayPointSize: CGSize,
+        displayPixelSize: CGSize,
+        scaleFactor: CGFloat
+    ) -> CGRect? {
+        guard requestedRect.width > 0,
+              requestedRect.height > 0,
+              displayPointSize.width > 0,
+              displayPointSize.height > 0,
+              displayPixelSize.width > 0,
+              displayPixelSize.height > 0,
+              scaleFactor > 0 else { return nil }
+
+        let clipped = requestedRect.standardized.intersection(
+            CGRect(origin: .zero, size: displayPointSize)
+        )
+        guard clipped.width > 0, clipped.height > 0 else { return nil }
+
+        let pixelMinX = max(0, floor(clipped.minX * scaleFactor))
+        let pixelMinY = max(0, floor(clipped.minY * scaleFactor))
+        let pixelMaxX = min(displayPixelSize.width, ceil(clipped.maxX * scaleFactor))
+        let pixelMaxY = min(displayPixelSize.height, ceil(clipped.maxY * scaleFactor))
+        guard pixelMaxX > pixelMinX, pixelMaxY > pixelMinY else { return nil }
+
+        return CGRect(
+            x: pixelMinX / scaleFactor,
+            y: pixelMinY / scaleFactor,
+            width: (pixelMaxX - pixelMinX) / scaleFactor,
+            height: (pixelMaxY - pixelMinY) / scaleFactor
+        )
+    }
 }

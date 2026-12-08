@@ -14,7 +14,7 @@ final class SelectionToolOptionsView: NSView {
         usesFontSize = [.text, .numberedMarker, .callout, .note, .sticker].contains(item)
         super.init(frame: CGRect(x: 0, y: 0, width: 520, height: 44))
         wantsLayer = true
-        layer?.backgroundColor = NSColor.white.cgColor
+        layer?.backgroundColor = ScreenshotChromePalette.surface.cgColor
         configure(item: item, options: options)
     }
 
@@ -40,7 +40,7 @@ final class SelectionToolOptionsView: NSView {
             button.wantsLayer = true
             button.layer?.cornerRadius = 5
             let selected = usesFontSize ? options.fontSize == value : options.lineWidth == value
-            button.layer?.backgroundColor = selected ? NSColor(calibratedRed: 0, green: 0.60, blue: 1, alpha: 0.14).cgColor : NSColor.clear.cgColor
+            button.layer?.backgroundColor = selected ? ScreenshotChromePalette.selectedBackground.cgColor : NSColor.clear.cgColor
             if !usesFontSize {
                 button.image = lineImage(width: value)
                 button.imagePosition = .imageOnly
@@ -82,8 +82,8 @@ final class SelectionToolOptionsView: NSView {
             button.layer?.backgroundColor = NSColor(screenshotColor: color).cgColor
             button.layer?.borderWidth = color == options.color ? 2 : 0.5
             button.layer?.borderColor = color == options.color
-                ? NSColor(calibratedRed: 0, green: 0.60, blue: 1, alpha: 1).cgColor
-                : NSColor.black.withAlphaComponent(0.18).cgColor
+                ? ScreenshotChromePalette.accent.cgColor
+                : ScreenshotChromePalette.border.cgColor
             button.setAccessibilityLabel("颜色 \(index + 1)")
             button.widthAnchor.constraint(equalToConstant: 16).isActive = true
             button.heightAnchor.constraint(equalToConstant: 16).isActive = true
@@ -101,7 +101,7 @@ final class SelectionToolOptionsView: NSView {
     private func lineImage(width: Double) -> NSImage {
         let image = NSImage(size: CGSize(width: 24, height: 24))
         image.lockFocus()
-        NSColor(calibratedWhite: 0.18, alpha: 1).setFill()
+        ScreenshotChromePalette.text.setFill()
         NSBezierPath(ovalIn: CGRect(x: 12 - width / 2, y: 12 - width / 2, width: width, height: width)).fill()
         image.unlockFocus()
         return image

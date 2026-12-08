@@ -1,10 +1,23 @@
 import AppKit
+import ImageIO
 import ScreenshotFeature
+import TouchFeatureAPI
 
 @MainActor
 protocol ScreenshotSelectionPresenting: AnyObject, Sendable {
+    var presentationError: ScreenshotFeatureError? { get }
+    var hasVisiblePanels: Bool { get }
+    func configure(configuration: ScreenshotFeatureConfiguration)
+    func prepare(from content: ScreenshotSelectionContent) async throws
     func select(from content: ScreenshotSelectionContent) async -> ScreenshotSelectionResult?
     func cancel()
+}
+
+extension ScreenshotSelectionPresenting {
+    var presentationError: ScreenshotFeatureError? { nil }
+    var hasVisiblePanels: Bool { true }
+    func configure(configuration: ScreenshotFeatureConfiguration) {}
+    func prepare(from content: ScreenshotSelectionContent) async throws {}
 }
 
 enum ScreenshotSelectionCompletionAction: Equatable, Sendable {
@@ -35,6 +48,15 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
         case calloutBoxMove(id: UUID, lastPoint: CGPoint)
     }
 
+    private(set) var presentationError: ScreenshotFeatureError?
+    private var configuration = ScreenshotFeatureConfiguration()
+    private var frozenImages: [UInt32: CGImage] = [:]
+    private var preparedContent: ScreenshotSelectionContent?
+    private var imagePreparationTask: Task<[UInt32: CGImage], any Error>?
+    private var preparationGeneration = 0
+    private var interfaceRegionResolvers: [UInt32: InterfaceRegionResolver] = [:]
+    private var interfaceRegionTask: Task<[UInt32: InterfaceRegionResolver], Never>?
+    private var interfaceRegionGeneration = 0
     private var panels: [SelectionOverlayPanel] = []
     private var views: [UInt32: SelectionOverlayView] = [:]
     private var continuation: CheckedContinuation<ScreenshotSelectionResult?, Never>?
@@ -47,6 +69,14 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
     private var dragSession: DragSession?
     private var isSpacePressed = false
     private var isSelectionCommitted = false
+    /// Tab 循环选中的堆叠窗口；nil 表示未循环（跟随最顶层）。
+    private var cycledWindowID: UInt32?
+    /// 悬停桌面等非窗口区域时给出的整屏候选是否处于生效状态。
+    private var isFullScreenHover = false
+    /// 仅用于检测 Option 状态变化并即时刷新悬停选区。
+    private var isOptionPressed = false
+    /// 吸附候选的稳定器（距离迟滞 + 时间迟滞）。
+    private var selectionStabilizer = AdaptiveSelectionStabilizer()
     private var selectedToolbarItem: SelectionToolbarItem?
     private var windowShadowIncluded = true
     private var toolbarStatus = ""
@@ -59,19 +89,64 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
     private let startsWithCommittedSelection: Bool
     private let completionActionOverride: ScreenshotSelectionCompletionAction?
     private let automaticallyCompletesOnMouseUp: Bool
+    /// 一次截图请求在触发瞬间冻结的显示器。不能等 ScreenCaptureKit 枚举完成后
+    /// 再读取鼠标或 key/main screen，否则应用激活会把外接屏请求误导回主屏。
+    private let preferredDisplayID: UInt32?
+    private var localKeyMonitor: Any?
+    private var sessionObserverTokens: [NSObjectProtocol] = []
+    private var workspaceObserverTokens: [NSObjectProtocol] = []
+    private var inactiveEscapeHotKey: GlobalHotKeyController?
+    private var didObserveActiveApplication = false
+
+    var hasVisiblePanels: Bool {
+        panels.contains { $0.isVisible }
+    }
 
     init(
         startsWithCommittedSelection: Bool = false,
         completionActionOverride: ScreenshotSelectionCompletionAction? = nil,
-        automaticallyCompletesOnMouseUp: Bool = false
+        automaticallyCompletesOnMouseUp: Bool = false,
+        preferredDisplayID: UInt32? = nil
     ) {
         self.startsWithCommittedSelection = startsWithCommittedSelection
         self.completionActionOverride = completionActionOverride
         self.automaticallyCompletesOnMouseUp = automaticallyCompletesOnMouseUp
+        self.preferredDisplayID = preferredDisplayID
+    }
+
+    func configure(configuration: ScreenshotFeatureConfiguration) { self.configuration = configuration }
+
+    func prepare(from content: ScreenshotSelectionContent) async throws {
+        imagePreparationTask?.cancel()
+        preparationGeneration &+= 1
+        let generation = preparationGeneration
+        preparedContent = nil
+        frozenImages.removeAll()
+        let decoder = Task.detached(priority: .userInitiated) {
+            try FrozenSelectionImageLoader.load(content)
+        }
+        imagePreparationTask = decoder
+        let images = try await withTaskCancellationHandler {
+            try await decoder.value
+        } onCancel: { decoder.cancel() }
+        try Task.checkCancellation()
+        guard generation == preparationGeneration else { throw CancellationError() }
+        imagePreparationTask = nil
+        frozenImages = images
+        preparedContent = content
     }
 
     func select(from content: ScreenshotSelectionContent) async -> ScreenshotSelectionResult? {
-        await withTaskCancellationHandler {
+        do {
+            if preparedContent != content { try await prepare(from: content) }
+            try Task.checkCancellation()
+        } catch {
+            if !(error is CancellationError) {
+                presentationError = (error as? ScreenshotFeatureError) ?? .storageFailed(message: "冻结画面无法读取，请重新截图")
+            }
+            return nil
+        }
+        return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 self.continuation = continuation
                 present(content)
@@ -82,38 +157,80 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
     }
 
     func cancel() {
+        preparationGeneration &+= 1
+        imagePreparationTask?.cancel()
+        imagePreparationTask = nil
+        preparedContent = nil
+        frozenImages.removeAll()
         finish(with: nil)
     }
 
     func mouseMoved(on displayID: UInt32, to point: CGPoint) {
         pointer = point
+        if selectedToolbarItem == .colorPicker {
+            updatePickedColor(on: displayID, at: point, copies: false)
+            updateViews()
+            return
+        }
         if updatePendingCalloutEndpoint(to: point) {
             updateViews()
             return
         }
-        guard dragSession == nil else {
-            updateViews()
-            return
-        }
-        // 已创建的区域仍归属于最初的显示器；仅仅把指针移到另一块屏幕
-        // 不应改变 Enter 完成和方向键微调所使用的 displayID。
-        guard selection == nil || snappedWindow != nil else {
+        // 自动吸附只在框选阶段生效；选区确认后进入标注/编辑阶段，
+        // 鼠标移动不再改变选区，便于在框选图上用线条做标记。
+        guard AdaptiveSelectionResolver.allowsHoverSelection(
+            isSelectionCommitted: isSelectionCommitted,
+            isDragging: dragSession != nil,
+            hasSnappedWindow: snappedWindow != nil,
+            selectionExists: selection != nil,
+            isFullScreenHover: isFullScreenHover
+        ) else {
             updateViews()
             return
         }
         activeDisplayID = displayID
-        if let match = resolver.candidate(at: point) {
-            selection = match.frame
+        let matches = resolver.candidates(at: point)
+        if let cycledWindowID,
+           let match = matches.first(where: { $0.windowID == cycledWindowID }) {
+            selectionStabilizer.reset()
+            // Tab 循环选中的堆叠窗口仍覆盖指针：保持选中并随悬停收紧内部区域。
+            selection = automaticSelection(at: point, displayID: displayID, window: match)
             snappedWindow = match
-        } else if snappedWindow != nil {
-            selection = nil
+        } else if let match = matches.first {
+            // 默认吸附窗口级：悬停在大界面块上时由界面区域自动收紧（Option 可强制整窗）。
+            cycledWindowID = nil
+            isFullScreenHover = false
+            let frame = automaticSelection(at: point, displayID: displayID, window: match)
+            let isCard = frame != match.frame
+            let decision = selectionStabilizer.decide(
+                candidate: AdaptiveHoverDecision(
+                    frame: frame,
+                    windowID: match.windowID,
+                    level: isCard ? .card : .window
+                ),
+                pointer: point,
+                prefersCandidate: NSEvent.modifierFlags.contains(.option)
+            )
+            selection = decision.frame
+            snappedWindow = match
+        } else {
+            // 悬停在桌面等非窗口区域：给出整屏选区；按下即转入手动框选（拖拽优先）。
+            selectionStabilizer.reset()
+            cycledWindowID = nil
             snappedWindow = nil
+            selection = bounds(for: displayID)
+            isFullScreenHover = true
         }
         updateViews()
     }
 
     func mouseDown(on displayID: UInt32, at point: CGPoint) {
         pointer = point
+        if selectedToolbarItem == .colorPicker {
+            updatePickedColor(on: displayID, at: point, copies: true)
+            updateViews()
+            return
+        }
         activeDisplayID = displayID
         if let selectedAnnotationID,
            let annotation = annotationHistory.annotations.first(where: { $0.id == selectedAnnotationID }),
@@ -146,6 +263,15 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
             updateViews()
             return
         }
+        if !isSelectionCommitted, isFullScreenHover {
+            // 悬停桌面给出的整屏候选：按下即转入手动框选，拖拽优先；
+            // 未拖动松开后，下一次鼠标移动会重新给出整屏候选。
+            selection = SelectionGeometry.dragRect(from: point, to: point, in: bounds(for: displayID))
+            snappedWindow = nil
+            dragSession = .create(anchor: point)
+            updateViews()
+            return
+        }
         isSelectionCommitted = false
         toolbarStatus = ""
         if let match = snappedWindow {
@@ -157,6 +283,11 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
         } else if let selection,
            let handle = SelectionGeometry.handle(at: point, in: selection) {
             dragSession = .resize(handle: handle)
+        } else if let selection, selectedToolbarItem == nil, SelectionGeometry.isPointOnBorder(point, of: selection) {
+            dragSession = .move(lastPoint: point)
+        } else if let selection, selection.contains(point) {
+            // 点击在选区内部非边框区域：保留选区，不清除重拉，保护框内编辑逻辑
+            dragSession = nil
         } else {
             selection = SelectionGeometry.dragRect(
                 from: point,
@@ -220,7 +351,7 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
                 )
                 dragSession = .create(anchor: anchor)
             } else {
-                selection = match.frame
+                selection = automaticSelection(at: point, displayID: displayID, window: match)
             }
         case let .annotationEndpoint(id, pointIndex):
             if let selection {
@@ -297,6 +428,38 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
         updateViews()
     }
 
+    func rightMouseDown(on displayID: UInt32, at point: CGPoint) {
+        if let editingView = views.values.first(where: \.isEditingInlineText) {
+            editingView.cancelInlineTextEditing()
+            return
+        }
+        if let activeAnnotationID {
+            annotationHistory.remove(id: activeAnnotationID)
+            self.activeAnnotationID = nil
+            dragSession = nil
+            updateViews()
+            return
+        }
+        if pendingCalloutID != nil {
+            discardPendingCallout()
+            updateViews()
+            return
+        }
+        if isSelectionCommitted {
+            isSelectionCommitted = false
+            selection = nil
+            snappedWindow = nil
+            isFullScreenHover = false
+            selectedToolbarItem = nil
+            selectedAnnotationID = nil
+            annotationHistory.reset()
+            toolbarStatus = ""
+            mouseMoved(on: displayID, to: point)
+        } else {
+            cancel()
+        }
+    }
+
     func keyDown(_ event: NSEvent) {
         if event.modifierFlags.contains(.command),
            event.charactersIgnoringModifiers?.lowercased() == "z" {
@@ -314,6 +477,9 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
             completeSelection()
         case 49:
             isSpacePressed = true
+        case 48:
+            // Tab 在指针处的堆叠窗口间循环切换。
+            cycleStackedWindows()
         case 123:
             nudge(.left, accelerated: event.modifierFlags.contains(.shift))
         case 124:
@@ -333,16 +499,148 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
         if event.keyCode == 49 { isSpacePressed = false }
     }
 
+    /// Option 按下/松开时立即刷新悬停选区：按住强制整窗，松开恢复界面区域收紧，
+    /// 不必等待下一次鼠标移动。
+    func flagsChanged(_ event: NSEvent) {
+        let pressed = event.modifierFlags.contains(.option)
+        guard pressed != isOptionPressed else { return }
+        isOptionPressed = pressed
+        guard dragSession == nil,
+              let displayID = activeDisplayID else { return }
+        mouseMoved(on: displayID, to: pointer)
+    }
+
+    private func rebuildWindowResolver(shadow: ScreenshotWindowShadow) {
+        resolver = WindowSnapResolver(windows: content.windows.map { window in
+            var window = window
+            if let rect = content.windowSelectionRect(id: window.id, shadow: shadow) { window.frame = rect }
+            return window
+        })
+        if let match = snappedWindow, let rect = content.windowSelectionRect(id: match.windowID, shadow: shadow) {
+            let frame = CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+            let updatedMatch = WindowSnapMatch(windowID: match.windowID, frame: frame, title: match.title)
+            snappedWindow = updatedMatch
+            selection = automaticSelection(at: pointer, displayID: activeDisplayID, window: updatedMatch)
+        }
+    }
+
+    private func automaticSelection(
+        at point: CGPoint,
+        displayID: UInt32?,
+        window match: WindowSnapMatch
+    ) -> CGRect {
+        guard let displayID,
+              let window = content.windows.first(where: { $0.id == match.windowID }) else {
+            return match.frame
+        }
+        // Option 按住时强制整窗：忽略界面区域收紧，便于一次取到完整窗口。
+        let interfaceRegion: CGRect?
+        if NSEvent.modifierFlags.contains(.option) {
+            interfaceRegion = nil
+        } else {
+            interfaceRegion = interfaceRegionResolvers[displayID]?.region(at: point)
+        }
+        return AdaptiveSelectionResolver.selection(
+            at: point,
+            window: window,
+            presentedWindowFrame: match.frame,
+            interfaceRegion: interfaceRegion
+        ).frame
+    }
+
+    /// Tab 在指针处的堆叠窗口间循环：默认吸附最顶层，每按一次切到下一层窗口。
+    private func cycleStackedWindows() {
+        guard AdaptiveSelectionResolver.allowsHoverSelection(
+            isSelectionCommitted: isSelectionCommitted,
+            isDragging: dragSession != nil,
+            hasSnappedWindow: snappedWindow != nil,
+            selectionExists: selection != nil,
+            isFullScreenHover: isFullScreenHover
+        ), let displayID = activeDisplayID else { return }
+        let matches = resolver.candidates(at: pointer)
+        guard matches.count > 1 else { return }
+        let currentIndex = cycledWindowID.flatMap { id in
+            matches.firstIndex(where: { $0.windowID == id })
+        } ?? 0
+        let nextIndex = (currentIndex + 1) % matches.count
+        let match = matches[nextIndex]
+        selectionStabilizer.reset()
+        cycledWindowID = match.windowID
+        isFullScreenHover = false
+        selection = automaticSelection(at: pointer, displayID: displayID, window: match)
+        snappedWindow = match
+        toolbarStatus = "Tab 切换堆叠窗口 \(nextIndex + 1)/\(matches.count)，Enter 确认"
+        updateViews()
+    }
+
+    private func prepareInterfaceRegions() {
+        interfaceRegionTask?.cancel()
+        interfaceRegionResolvers.removeAll()
+        interfaceRegionGeneration += 1
+        let generation = interfaceRegionGeneration
+        let images = content.displays.compactMap { display -> (UInt32, CGImage)? in
+            guard let image = frozenImages[display.id] else { return nil }
+            return (display.id, image)
+        }
+        guard !images.isEmpty else { return }
+        // 窗口几何作为识别的硬边界：相邻窗口与桌面的背景色往往只差几个灰阶，
+        // 纯靠颜色会把它们并成一个跨窗口的大区域，吸附结果就会与指针无关。
+        let windowFrames = content.windows.compactMap { window -> CGRect? in
+            guard window.isOnScreen else { return nil }
+            return CGRect(
+                x: window.frame.x,
+                y: window.frame.y,
+                width: window.frame.width,
+                height: window.frame.height
+            )
+        }
+        let task = Task.detached(priority: .utility) { [content] in
+            var result: [UInt32: InterfaceRegionResolver] = [:]
+            for (displayID, image) in images {
+                guard !Task.isCancelled else { return result }
+                guard let display = content.displays.first(where: { $0.id == displayID }),
+                      let resolver = InterfaceRegionResolver(
+                          image: image,
+                          display: display,
+                          windowFrames: windowFrames
+                      ) else { continue }
+                result[displayID] = resolver
+            }
+            return result
+        }
+        interfaceRegionTask = task
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let resolvers = await task.value
+            guard !task.isCancelled, self.interfaceRegionGeneration == generation else { return }
+            self.interfaceRegionResolvers = resolvers
+            self.interfaceRegionTask = nil
+            guard self.dragSession == nil, self.snappedWindow != nil,
+                  let displayID = self.activeDisplayID else { return }
+            // 异步识别完成后只更新自动选框，不改动手动拖拽或正在标注的选区。
+            self.mouseMoved(on: displayID, to: self.pointer)
+        }
+    }
+
     private func present(_ content: ScreenshotSelectionContent) {
         closePanels()
         self.content = content
-        resolver = WindowSnapResolver(windows: content.windows)
+        presentationError = nil
+        interfaceRegionResolvers.removeAll()
+        prepareInterfaceRegions()
+        rebuildWindowResolver(shadow: .included)
         selection = nil
         snappedWindow = nil
         activeDisplayID = nil
         dragSession = nil
         isSpacePressed = false
         isSelectionCommitted = false
+        // 每次重新进入截图都要清空上一轮的吸附稳定状态与堆叠/整屏残留，
+        // 否则第一次悬停会沿用上一张图的选框，表现为「粘滞」和「吸到别处」。
+        selectionStabilizer.reset()
+        cycledWindowID = nil
+        isFullScreenHover = false
+        isOptionPressed = false
         selectedToolbarItem = nil
         windowShadowIncluded = true
         toolbarStatus = ""
@@ -351,6 +649,10 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
         pendingCalloutID = nil
         selectedAnnotationID = nil
 
+        // 应用被隐藏时窗口不会被绘制：先把应用恢复可见，遮罩才会真正出现在屏幕上。
+        if NSApp.isHidden {
+            NSApp.unhide(nil)
+        }
         for display in content.displays {
             guard let screen = screen(for: display.id) else { continue }
             let panel = SelectionOverlayPanel(
@@ -360,7 +662,8 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
                 defer: false,
                 screen: screen
             )
-            let view = SelectionOverlayView(display: display, controller: self)
+            panel.setFrame(screen.frame, display: true)
+            let view = SelectionOverlayView(display: display, controller: self, frozenImage: frozenImages[display.id], configuration: configuration)
             panel.contentView = view
             panel.identifier = NSUserInterfaceItemIdentifier("screenshot.selection.overlay")
             panel.title = "screenshot.selection.overlay"
@@ -368,6 +671,10 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
             panel.setAccessibilityLabel("截图区域选择")
             panel.level = .screenSaver
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            // NSPanel 默认 hidesOnDeactivate 为 true：后台协作激活稍有延迟或外部切换
+            // 就会把遮罩静默隐藏，但 continuation 仍在挂起，导致后续快捷键永久落入 busy。
+            panel.hidesOnDeactivate = false
+            panel.isMovableByWindowBackground = false
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.hasShadow = false
@@ -383,7 +690,29 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
             return
         }
 
-        let preferredID = content.displays.first(where: { $0.id == CGMainDisplayID() })?.id
+        // 截图快捷键来自后台时，必须等遮罩窗口全部就绪后再激活应用。
+        // 若在此之前激活，WindowServer 可能短暂恢复刚隐藏的启动器表面。
+        // 隐藏态也要走这条路径：只判 isActive 会漏掉「已隐藏但 isActive 仍为真」的
+        // 组合，导致遮罩排在前面却不绘制，直到用户点 Dock 图标才出现。
+        if CapturePresentationPolicy.needsActivation(
+            isApplicationActive: NSApp.isActive,
+            isApplicationHidden: NSApp.isHidden
+        ) {
+            activateApplicationForFeaturePanel()
+            // 激活后重新排前一次，彻底排除「隐藏期间排前无效」的情况。
+            for panel in panels {
+                panel.orderFrontRegardless()
+            }
+        }
+        didObserveActiveApplication = NSApp.isActive && !NSApp.isHidden
+
+        let targetDisplayID = preferredDisplayID ?? TouchScreenPlacement.activeDisplayID
+        let preferredID = Self.preferredDisplayID(
+            in: content,
+            mouseDisplayID: targetDisplayID
+        )
+            ?? content.displays.first(where: { $0.id == targetDisplayID })?.id
+            ?? content.displays.first(where: { $0.id == CGMainDisplayID() })?.id
             ?? content.displays.first?.id
         if let preferredID, let view = views[preferredID], let panel = view.window {
             activeDisplayID = preferredID
@@ -402,33 +731,28 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
             panel.makeFirstResponder(view)
             panel.makeKey()
         }
+        installSessionMonitors()
+    }
+
+    static func preferredDisplayID(
+        in content: ScreenshotSelectionContent,
+        mouseDisplayID: UInt32?
+    ) -> UInt32? {
+        guard let mouseDisplayID else { return nil }
+        return content.displays.first(where: { $0.id == mouseDisplayID })?.id
     }
 
     private func completeSelection(action: ScreenshotSelectionCompletionAction = .copy) {
         commitInlineTextEditing()
         discardPendingCallout()
-        guard let selection, selection.width > 0, selection.height > 0 else { return }
-        let target: ScreenshotCaptureTarget
-        if let snappedWindow {
-            target = .window(windowID: snappedWindow.windowID)
-        } else {
-            guard let displayID = activeDisplayID,
-                  bounds(for: displayID).intersects(selection) else { return }
-            let displayBounds = bounds(for: displayID)
-            if SelectionGeometry.covers(selection, displayBounds) {
-                target = .display(displayID: displayID)
-            } else {
-                target = .region(
-                    displayID: displayID,
-                    rect: ScreenshotRect(
-                        x: selection.minX,
-                        y: selection.minY,
-                        width: selection.width,
-                        height: selection.height
-                    )
-                )
-            }
-        }
+        guard let selection, selection.width > 0, selection.height > 0,
+              let displayID = activeDisplayID,
+              let target = AdaptiveSelectionResolver.captureTarget(
+                  selection: selection,
+                  displayID: displayID,
+                  displayBounds: bounds(for: displayID),
+                  window: snappedWindow
+              ) else { return }
         finish(with: ScreenshotSelectionResult(
             target: target,
             completionAction: completionActionOverride ?? action,
@@ -440,6 +764,7 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
     private func nudge(_ direction: SelectionNudgeDirection, accelerated: Bool) {
         guard let selection, let displayID = activeDisplayID else { return }
         snappedWindow = nil
+        isFullScreenHover = false
         isSelectionCommitted = true
         self.selection = SelectionGeometry.nudge(
             selection,
@@ -457,13 +782,154 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
         }
         self.continuation = nil
         closePanels()
+        preparedContent = nil
+        frozenImages.removeAll()
         continuation.resume(returning: result)
     }
 
     private func closePanels() {
+        removeSessionMonitors()
+        interfaceRegionTask?.cancel()
+        interfaceRegionTask = nil
+        interfaceRegionGeneration += 1
+        for view in views.values { view.prepareForClose() }
         for panel in panels { panel.orderOut(nil) }
         panels.removeAll()
         views.removeAll()
+    }
+
+    private static var isRunningUnderTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
+    private static var shouldIgnoreExternalDeactivationForTesting: Bool {
+        isRunningUnderTests
+            || CommandLine.arguments.contains("--screenshot-selection-fixture")
+    }
+
+    private func handleEscapeKey() {
+        if let editingView = views.values.first(where: \.isEditingInlineText) {
+            editingView.cancelInlineTextEditing()
+            return
+        }
+        cancel()
+    }
+
+    private func installSessionMonitors() {
+        removeSessionMonitors()
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            if event.keyCode == 53 {
+                self.handleEscapeKey()
+                return nil
+            }
+            if event.keyCode == 36 || event.keyCode == 52 || event.keyCode == 76,
+               !self.views.values.contains(where: \.isEditingInlineText),
+               !(NSApp.keyWindow?.firstResponder is SelectionOverlayView) {
+                self.completeSelection()
+                return nil
+            }
+            return event
+        }
+
+        if !NSApp.isActive, !Self.isRunningUnderTests {
+            let escapeHotKey = GlobalHotKeyController(identifier: 9_901)
+            try? escapeHotKey.start(shortcut: .init(modifiers: [], key: "escape")) { [weak self] _ in
+                self?.handleEscapeKey()
+            }
+            inactiveEscapeHotKey = escapeHotKey
+        }
+
+        let center = NotificationCenter.default
+        sessionObserverTokens.append(center.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: NSApp,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.didObserveActiveApplication = true
+                self.inactiveEscapeHotKey?.stop()
+                self.inactiveEscapeHotKey = nil
+                for panel in self.panels {
+                    panel.orderFrontRegardless()
+                }
+                if let id = self.activeDisplayID,
+                   let view = self.views[id],
+                   let panel = view.window {
+                    if !view.containsCurrentFirstResponder {
+                        panel.makeFirstResponder(view)
+                    }
+                    panel.makeKey()
+                }
+            }
+        })
+        sessionObserverTokens.append(center.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: NSApp,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.cancel() }
+        })
+
+        guard !Self.shouldIgnoreExternalDeactivationForTesting else { return }
+        sessionObserverTokens.append(center.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: NSApp,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.didObserveActiveApplication else { return }
+                self.cancel()
+            }
+        })
+
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        workspaceObserverTokens.append(workspaceCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let activatedPID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey]
+                as? NSRunningApplication)?.processIdentifier
+            MainActor.assumeIsolated {
+                if let activatedPID, activatedPID != myPID {
+                    self?.cancel()
+                }
+            }
+        })
+        for name in [
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification
+        ] {
+            workspaceObserverTokens.append(workspaceCenter.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.cancel() }
+            })
+        }
+    }
+
+    private func removeSessionMonitors() {
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+        inactiveEscapeHotKey?.stop()
+        inactiveEscapeHotKey = nil
+        for token in sessionObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        sessionObserverTokens.removeAll()
+        for token in workspaceObserverTokens {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        workspaceObserverTokens.removeAll()
     }
 
     private func updateViews() {
@@ -505,11 +971,14 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
     }
 
     private func screen(for displayID: UInt32) -> NSScreen? {
-        NSScreen.screens.first { screen in
+        if let matched = NSScreen.screens.first(where: { screen in
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
                     as? NSNumber else { return false }
             return number.uint32Value == displayID
+        }) {
+            return matched
         }
+        return TouchScreenPlacement.screen(displayID: displayID)
     }
 
     func selectionToolbar(_ toolbar: SelectionToolbarView, didChoose item: SelectionToolbarItem) {
@@ -568,6 +1037,7 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
         setWindowShadowIncluded included: Bool
     ) {
         windowShadowIncluded = included
+        rebuildWindowResolver(shadow: included ? .included : .excluded)
         toolbarStatus = included ? "已保留窗口阴影" : "已去除窗口阴影"
         updateViews()
     }
@@ -633,6 +1103,10 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
         if item != .cancel { commitInlineTextEditing() }
         if item != .callout { discardPendingCallout() }
         switch item {
+        case .colorPicker:
+            selectedToolbarItem = item
+            toolbarStatus = "移动查看 RGB / HEX，点击复制 RGB，Option+点击复制 HEX"
+            updateViews()
         case .cancel:
             cancel()
         case .copy, .save, .pin, .recognizeText, .translate, .scrollingCapture, .gifRecording:
@@ -656,6 +1130,24 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
                 toolbarStatus = "“\(item.title)”正在接入"
             }
             updateViews()
+        }
+    }
+
+    private func updatePickedColor(on displayID: UInt32, at point: CGPoint, copies: Bool) {
+        guard let selection, selection.contains(point),
+              let display = content.displays.first(where: { $0.id == displayID }),
+              let image = frozenImages[displayID],
+              let color = FrozenScreenshotPixelSampler.color(image: image, display: display, point: point) else {
+            toolbarStatus = "请在选区内取色"
+            return
+        }
+        toolbarStatus = "\(color.rgbString)  \(color.hexString)"
+        if copies {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            let copiesHEX = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+            let succeeded = pasteboard.setString(copiesHEX ? color.hexString : color.rgbString, forType: .string)
+            toolbarStatus += succeeded ? " · 已复制" : " · 复制失败，请重试"
         }
     }
 
@@ -969,4 +1461,45 @@ final class SelectionOverlayController: ScreenshotSelectionPresenting, Selection
 final class SelectionOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+}
+
+// 只采样冻结原图，避免选区遮罩、标注和工具栏污染颜色。坐标为虚拟桌面左上原点。
+enum FrozenScreenshotPixelSampler {
+    static func color(image: CGImage, display: ScreenshotDisplayDescriptor, point: CGPoint) -> ScreenshotColor? {
+        let x = Int(floor((point.x - display.frame.x) * Double(image.width) / display.frame.width))
+        let y = Int(floor((point.y - display.frame.y) * Double(image.height) / display.frame.height))
+        guard x >= 0, y >= 0, x < image.width, y < image.height,
+              let pixel = image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)),
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: 4)
+        guard let context = CGContext(data: &bytes, width: 1, height: 1, bitsPerComponent: 8,
+            bytesPerRow: 4, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return nil }
+        context.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let alpha = Double(bytes[3]) / 255
+        guard alpha > 0 else { return .init(red: 0, green: 0, blue: 0, alpha: 0) }
+        return .init(red: UInt8(min(255, (Double(bytes[0]) / alpha).rounded())),
+            green: UInt8(min(255, (Double(bytes[1]) / alpha).rounded())),
+            blue: UInt8(min(255, (Double(bytes[2]) / alpha).rounded())), alpha: bytes[3])
+    }
+}
+
+/// 原帧磁盘读取及完整解码只在后台执行；不缩放、不重新编码。
+enum FrozenSelectionImageLoader {
+    nonisolated static func load(_ content: ScreenshotSelectionContent) throws -> [UInt32: CGImage] {
+        guard !content.frozenArtifacts.isEmpty else { return [:] }
+        let paths = try ScreenshotFeaturePaths.applicationSupport()
+        var images: [UInt32: CGImage] = [:]
+        for artifact in content.frozenArtifacts {
+            try Task.checkCancellation()
+            guard let id = artifact.displays.first?.id,
+                  let url = try? paths.resolve(relativePath: artifact.relativePath),
+                  let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
+                throw ScreenshotFeatureError.storageFailed(message: "冻结画面无法读取，请重新截图")
+            }
+            images[id] = image
+        }
+        try Task.checkCancellation()
+        return images
+    }
 }

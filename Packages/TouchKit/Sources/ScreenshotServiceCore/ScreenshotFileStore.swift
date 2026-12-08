@@ -75,13 +75,20 @@ public struct ScreenshotServiceStorageRoot: Equatable, Sendable {
 }
 
 public protocol ScreenshotImageEncoding: Sendable {
-    func encode(_ image: CGImage, options: ScreenshotOutputOptions) throws -> Data
+    func encode(_ image: CGImage, options: ScreenshotOutputOptions, scaleFactor: Double) throws -> Data
+}
+
+extension ScreenshotImageEncoding {
+    /// 后向兼容：未提供 scaleFactor 时默认使用 1（72 DPI）。
+    public func encode(_ image: CGImage, options: ScreenshotOutputOptions) throws -> Data {
+        try encode(image, options: options, scaleFactor: 1)
+    }
 }
 
 public struct ImageIOScreenshotEncoder: ScreenshotImageEncoding {
     public init() {}
 
-    public func encode(_ image: CGImage, options: ScreenshotOutputOptions) throws -> Data {
+    public func encode(_ image: CGImage, options: ScreenshotOutputOptions, scaleFactor: Double) throws -> Data {
         let descriptor = ScreenshotImageFormatDescriptor.for(options.format)
         let imageToEncode = descriptor.preservesAlpha ? image : try flattenedOnWhite(image)
         let data = NSMutableData()
@@ -93,8 +100,15 @@ public struct ImageIOScreenshotEncoder: ScreenshotImageEncoding {
         ) else {
             throw ScreenshotFeatureError.encodingFailed
         }
+        // Retina 2x → 144 DPI, 非 Retina 1x → 72 DPI。
+        // macOS 系统截图 screencapture 也使用这个约定；缺少 DPI 时默认 72 会
+        // 导致外部查看器（Preview/QuickLook/粘贴目标）将 Retina 截图按 2 倍尺寸
+        // 显示，强制缩回后经过插值变模糊。
+        let dpi = max(1, scaleFactor) * 72.0
         let properties: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: min(1, max(0, options.quality))
+            kCGImageDestinationLossyCompressionQuality: min(1, max(0, options.quality)),
+            kCGImagePropertyDPIWidth: dpi,
+            kCGImagePropertyDPIHeight: dpi
         ]
         CGImageDestinationAddImage(destination, imageToEncode, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
@@ -245,6 +259,100 @@ public actor ScreenshotFileStore {
         self.now = now
     }
 
+    public func purgeStaleFrozenImages(maxAge: TimeInterval = 0) {
+        let canonicalRoot = rootURL.resolvingSymlinksInPath()
+        let directory = canonicalRoot.appendingPathComponent("Frozen", isDirectory: true)
+        guard fileManager.fileExists(atPath: directory.path),
+              directory.resolvingSymlinksInPath().standardizedFileURL.path == directory.standardizedFileURL.path else {
+            return
+        }
+        for url in (try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        )) ?? [] {
+            if maxAge <= 0 {
+                try? fileManager.removeItem(at: url)
+            } else if let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                      now().timeIntervalSince(date) > maxAge {
+                try? fileManager.removeItem(at: url)
+            }
+        }
+    }
+
+    // 冻结帧不生成缩略图、不进入历史；异常退出留下的帧在服务启动或下一次截图时清理。
+    public func storeFrozenImage(image: CGImage, display: ScreenshotDisplayDescriptor) throws -> ScreenshotArtifact {
+        let canonicalRoot = rootURL.resolvingSymlinksInPath()
+        let directory = canonicalRoot.appendingPathComponent("Frozen", isDirectory: true)
+        guard directory.resolvingSymlinksInPath().standardizedFileURL.path == directory.standardizedFileURL.path else {
+            throw ScreenshotFeatureError.storageFailed(message: "冻结目录不能指向其他目录")
+        }
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        purgeStaleFrozenImages(maxAge: 300)
+        let id = UUID()
+        let path = "Frozen/\(id.uuidString.lowercased()).tiff"
+        let data = try encodeFrozenImage(image, scaleFactor: display.scaleFactor)
+        let url = try ScreenshotFeaturePaths(rootURL: rootURL).resolve(relativePath: path)
+        do {
+            try writer.write(data, to: url, replacingExisting: false)
+            try Task.checkCancellation()
+        } catch {
+            try? fileManager.removeItem(at: url)
+            throw error
+        }
+        return .init(id: id, createdAt: now(), captureMode: .fullScreen, relativePath: path,
+            thumbnailRelativePath: nil, pointSize: .init(width: display.frame.width, height: display.frame.height),
+            pixelSize: .init(width: Double(image.width), height: Double(image.height)), uniformTypeIdentifier: UTType.tiff.identifier,
+            sha256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(), displays: [display])
+    }
+
+    // 选区出现前只需要冻结原始像素，无需在这条关键路径上压缩整个桌面。
+    // TIFF 的无压缩模式保留像素、alpha、色彩空间和 DPI；正式产物仍按用户格式导出。
+    private func encodeFrozenImage(_ image: CGImage, scaleFactor: Double) throws -> Data {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.tiff.identifier as CFString, 1, nil) else {
+            throw ScreenshotFeatureError.encodingFailed
+        }
+        let properties: [CFString: Any] = [
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 1],
+            kCGImagePropertyDPIWidth: max(1, scaleFactor) * 72,
+            kCGImagePropertyDPIHeight: max(1, scaleFactor) * 72
+        ]
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw ScreenshotFeatureError.encodingFailed }
+        return data as Data
+    }
+
+    public func loadFrozenImage(_ artifact: ScreenshotArtifact) throws -> CapturedScreenImage {
+        guard let source = CGImageSourceCreateWithURL(try frozenURL(for: artifact) as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw ScreenshotFeatureError.targetUnavailable
+        }
+        return .init(image: image)
+    }
+
+    public func discardFrozenImages(_ artifacts: [ScreenshotArtifact]) throws {
+        for artifact in artifacts {
+            let url = try frozenURL(for: artifact)
+            if fileManager.fileExists(atPath: url.path) { try fileManager.removeItem(at: url) }
+        }
+    }
+
+    private func frozenURL(for artifact: ScreenshotArtifact) throws -> URL {
+        // 同时允许此前的 PNG 冻结帧，确保更新前已开始的截图仍可清理。
+        let fileExtension: String
+        switch artifact.uniformTypeIdentifier {
+        case UTType.png.identifier: fileExtension = "png"
+        case UTType.tiff.identifier: fileExtension = "tiff"
+        default: throw ScreenshotFeatureError.targetUnavailable
+        }
+        let name = "\(artifact.id.uuidString.lowercased()).\(fileExtension)"
+        guard artifact.relativePath == "Frozen/\(name)" else { throw ScreenshotFeatureError.targetUnavailable }
+        let expected = rootURL.resolvingSymlinksInPath().appendingPathComponent("Frozen").appendingPathComponent(name).standardizedFileURL
+        let resolved = try ScreenshotFeaturePaths(rootURL: rootURL).resolve(relativePath: artifact.relativePath)
+        guard resolved.standardizedFileURL.path == expected.path else { throw ScreenshotFeatureError.targetUnavailable }
+        return resolved
+    }
+
     public func store(
         image: CGImage,
         request: ScreenshotCaptureRequest,
@@ -253,7 +361,8 @@ public actor ScreenshotFileStore {
     ) throws -> ScreenshotArtifact {
         try Task.checkCancellation()
         let descriptor = ScreenshotImageFormatDescriptor.for(request.output.format)
-        let encoded = try encoder.encode(image, options: request.output)
+        let scaleFactor = displays.map(\.scaleFactor).max() ?? 1
+        let encoded = try encoder.encode(image, options: request.output, scaleFactor: scaleFactor)
         try Task.checkCancellation()
 
         let createdAt = now()
@@ -403,7 +512,12 @@ public actor ScreenshotFileStore {
                 document: request.document
             )
             try Task.checkCancellation()
-            let data = try encoder.encode(rendered, options: request.output)
+            // 从原图像素与文档 point 画布尺寸推算 scale；无法推算时保守使用 1。
+            let canvasWidth = request.document.canvasSize.width
+            let exportScale = canvasWidth > 0
+                ? Double(sourceImage.width) / canvasWidth
+                : 1.0
+            let data = try encoder.encode(rendered, options: request.output, scaleFactor: exportScale)
             try fileManager.createDirectory(
                 at: destination.deletingLastPathComponent(),
                 withIntermediateDirectories: true

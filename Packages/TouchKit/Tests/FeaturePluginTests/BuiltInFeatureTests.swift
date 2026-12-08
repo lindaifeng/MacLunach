@@ -466,3 +466,11 @@ private final class ScreenshotRouterStub: ScreenshotActionRouting {
     #expect(router.deactivationCount == 1)
     #expect(router.actions.isEmpty)
 }
+
+@Test func dailyTaskRepositoryRejectsUnknownSchemaWithoutReplacingData() throws {
+    let storage = MemoryFeatureStorage()
+    storage.seedConfiguration(.init(schemaVersion: 999, data: Data("important".utf8)))
+    let repository = DailyTaskRepository(storage: storage)
+    #expect(throws: FeatureStorageError.invalidSchemaVersion(999)) { try repository.load() }
+    #expect(try storage.loadConfiguration()?.data == Data("important".utf8))
+}

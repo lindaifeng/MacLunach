@@ -21,7 +21,10 @@ struct FeatureCardView: View {
                     pluginID: plugin.manifest.id,
                     fallbackSymbolName: plugin.manifest.symbolName,
                     size: 38,
-                    fallbackColor: theme.icon.primary.color
+                    fallbackColor: theme.icon.primary.color,
+                    isActive: isHovered,
+                    neutralColor: theme.icon.neutral.color,
+                    tileColor: theme.card.fill.color
                 )
                 VStack(alignment: .leading, spacing: 3) {
                     Text(plugin.manifest.name)
@@ -49,12 +52,29 @@ struct FeatureCardView: View {
             .padding(.horizontal, 16)
             .frame(width: 260, height: 72)
             .background(
-                (isHovered ? theme.card.hoverFill : theme.card.fill).color,
+                (isHovered ? theme.card.selectedFill : theme.card.fill).color,
                 in: cardShape
             )
             .overlay {
                 cardShape
-                    .stroke((isHovered ? theme.card.hoverBorder : theme.card.border).color, lineWidth: 1)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                theme.panel.highlight.color.opacity(isHovered ? 1 : 0.55),
+                                Color.clear
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
+            }
+            .overlay {
+                cardShape
+                    .stroke(
+                        isHovered ? theme.accent.color.opacity(0.6) : theme.card.border.color,
+                        lineWidth: 1
+                    )
             }
             .shadow(
                 color: (isHovered ? theme.card.hoverShadow : theme.card.shadow).color.color,
@@ -161,6 +181,20 @@ struct CustomActionCardView: View {
             )
             .overlay {
                 cardShape
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                theme.panel.highlight.color.opacity(isHovered ? 1 : 0.55),
+                                Color.clear
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
+            }
+            .overlay {
+                cardShape
                     .stroke(
                         (isHovered ? theme.card.hoverBorder : theme.card.border).color,
                         lineWidth: 1
@@ -213,40 +247,41 @@ struct LauncherFeatureIcon: View {
     let pluginID: String
     let fallbackSymbolName: String
     let size: CGFloat
+    /// 强调色：只在 `isActive`（悬停/选中）时使用。
     let fallbackColor: Color
+    var isActive: Bool = false
+    /// 非激活状态使用的中性灰；为空时沿用强调色（兼容旧调用点）。
+    var neutralColor: Color?
+    var tileColor: Color?
 
-    var body: some View {
-        Group {
-            if let assetName = Self.assetNames[pluginID] {
-                Image(assetName)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-            } else {
-                Image(systemName: fallbackSymbolName)
-                    .font(.system(size: size * 0.58, weight: .semibold))
-                    .foregroundStyle(fallbackColor)
-                    .background(
-                        fallbackColor.opacity(0.12),
-                        in: RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                    )
-            }
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
+    /// 搜索结果等位置只给了占位符号时，按功能 ID 取对应的系统符号。
+    private var symbolName: String {
+        guard fallbackSymbolName == "bolt.fill" else { return fallbackSymbolName }
+        return Self.symbols[pluginID] ?? fallbackSymbolName
     }
 
-    private static let assetNames = [
-        "me.touch.finder": "FeatureIconFinder",
-        "me.touch.screenshot": "FeatureIconScreenshot",
-        "me.touch.super-right": "FeatureIconSuperRight",
-        "me.touch.daily-tasks": "FeatureIconDailyTask",
-        "me.touch.pomodoro": "FeatureIconPomodoro",
-        "me.touch.holiday-calendar": "FeatureIconHolidayCalendar",
-        "me.touch.markdown-preview": "FeatureIconMarkdown",
-        "me.touch.parser-tools": "FeatureIconParserTools",
-        "me.touch.clipboard": "FeatureIconClipboard",
-        "me.touch.translation": "FeatureIconTranslation",
-        "me.touch.ocr": "FeatureIconOCR"
+    private static let symbols = [
+        "me.touch.finder": "face.smiling",
+        "me.touch.screenshot": "crop",
+        "me.touch.super-right": "ellipsis",
+        "me.touch.daily-tasks": "checklist",
+        "me.touch.pomodoro": "timer",
+        "me.touch.holiday-calendar": "calendar.badge.clock",
+        "me.touch.markdown-preview": "text.document",
+        "me.touch.parser-tools": "curlybraces.square",
+        "me.touch.clipboard": "clipboard",
+        "me.touch.translation": "character.book.closed",
+        "me.touch.ocr": "text.viewfinder"
     ]
+
+    var body: some View {
+        let tint = isActive ? fallbackColor : (neutralColor ?? fallbackColor)
+        let tile = isActive ? fallbackColor.opacity(0.20) : (tileColor ?? fallbackColor.opacity(0.10))
+        Image(systemName: symbolName)
+            .font(.system(size: size * 0.5, weight: .medium))
+            .foregroundStyle(tint)
+            .frame(width: size, height: size)
+            .background(tile, in: RoundedRectangle(cornerRadius: size * 0.27, style: .continuous))
+            .accessibilityHidden(true)
+    }
 }

@@ -24,7 +24,39 @@
     <string>$(CURRENT_PROJECT_VERSION)</string>
     <key>LSUIElement</key>
     <false/>
+    <key>NSAppSleepDisabled</key>
+    <true/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoadsInWebContent</key>
+        <true/>
+    </dict>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Markdown 文档</string>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array><string>net.daringfireball.markdown</string></array>
+        </dict>
+    </array>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>net.daringfireball.markdown</string>
+            <key>UTTypeDescription</key><string>Markdown 文档</string>
+            <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>md</string><string>markdown</string></array>
+                <key>public.mime-type</key><string>text/markdown</string>
+            </dict>
+        </dict>
+    </array>
     <key>NSCalendarsFullAccessUsageDescription</key>
     <string>一念仅读取系统日历，以便在每日任务中显示当天安排。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>一念需要自动化控制访达以在新建文件或文件夹后自动进入重命名编辑状态。</string>
 </dict>
 </plist>

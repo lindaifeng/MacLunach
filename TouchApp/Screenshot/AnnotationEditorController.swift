@@ -30,7 +30,6 @@ final class AnnotationEditorController: NSWindowController, NSWindowDelegate {
     private var copyTask: Task<Void, Never>?
     private var exportTask: Task<Void, Never>?
     private var isClosingAfterConfirmation = false
-    private var isShowingCloseConfirmation = false
 
     convenience init(
         artifact: ScreenshotArtifact,
@@ -116,7 +115,7 @@ final class AnnotationEditorController: NSWindowController, NSWindowDelegate {
             .environmentObject(themeStore)
         )
         installWindowTopDragRegion(in: window)
-        window.center()
+        TouchScreenPlacement.center(window)
         window.delegate = self
         installKeyMonitor()
     }
@@ -136,7 +135,7 @@ final class AnnotationEditorController: NSWindowController, NSWindowDelegate {
         if isClosingAfterConfirmation || state.closeRequirement == .closeImmediately {
             return true
         }
-        guard !isShowingCloseConfirmation else { return false }
+        guard !state.isShowingCloseConfirmation else { return false }
         guard !state.isSaving else {
             NSSound.beep()
             return false
@@ -154,6 +153,8 @@ final class AnnotationEditorController: NSWindowController, NSWindowDelegate {
         copyTask = nil
         exportTask?.cancel()
         exportTask = nil
+        NSColorPanel.shared.setTarget(nil)
+        NSColorPanel.shared.setAction(nil)
         onClose(artifact.id)
     }
 
@@ -274,33 +275,22 @@ final class AnnotationEditorController: NSWindowController, NSWindowDelegate {
     }
 
     private func presentUnsavedChangesAlert(in window: NSWindow) {
-        isShowingCloseConfirmation = true
-        let alert = NSAlert()
-        alert.messageText = "要保存对此截图项目的修改吗？"
-        alert.informativeText = "选择“不保存”会丢弃当前标注图层，但不会删除原始截图。"
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "保存")
-        alert.addButton(withTitle: "不保存")
-        alert.addButton(withTitle: "取消")
-        alert.beginSheetModal(for: window) { [weak self] response in
+        state.onSaveClose = { [weak self] in
             guard let self else { return }
-            self.isShowingCloseConfirmation = false
-            switch response {
-            case .alertFirstButtonReturn:
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if await self.state.resolveClose(choice: .save) == .close {
-                        self.closeAfterConfirmation()
-                    } else {
-                        NSSound.beep()
-                    }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if await self.state.resolveClose(choice: .save) == .close {
+                    self.closeAfterConfirmation()
+                } else {
+                    NSSound.beep()
                 }
-            case .alertSecondButtonReturn:
-                self.closeAfterConfirmation()
-            default:
-                break
             }
         }
+        state.onDiscardClose = { [weak self] in
+            guard let self else { return }
+            self.closeAfterConfirmation()
+        }
+        state.isShowingCloseConfirmation = true
     }
 
     private func closeAfterConfirmation() {
@@ -324,7 +314,9 @@ final class AnnotationEditorController: NSWindowController, NSWindowDelegate {
         let options = AnnotationExportOptions()
         panel.title = "导出标注截图"
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = options.suggestedFileName(for: sourceURL)
+        panel.nameFieldStringValue = FeatureConfigurationStore().load().screenshot.suggestedFileName(
+            fileExtension: options.preferredFilenameExtension, at: artifact.createdAt
+        )
         panel.allowedContentTypes = [options.contentType]
         panel.accessoryView = NSHostingView(
             rootView: AnnotationExportAccessoryView(
@@ -411,37 +403,13 @@ final class AnnotationEditorController: NSWindowController, NSWindowDelegate {
     }
 
     private func presentCopyError(_ error: Error, document: AnnotationDocument) {
-        guard let window else {
-            reportEditorError(error)
-            return
-        }
-        let alert = NSAlert()
-        alert.messageText = "复制标注截图失败"
-        alert.informativeText = error.localizedDescription
-        alert.alertStyle = .critical
-        alert.addButton(withTitle: "重试")
-        alert.addButton(withTitle: "取消")
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn else { return }
-            self?.copyRenderedImage(document: document)
-        }
+        state.editorErrorMessage = "复制失败：\(error.localizedDescription)"
+        reportEditorError(error)
     }
 
     private func presentExportError(_ error: Error, request: ExportRequest) {
-        guard let window else {
-            reportEditorError(error)
-            return
-        }
-        let alert = NSAlert()
-        alert.messageText = "导出标注截图失败"
-        alert.informativeText = error.localizedDescription
-        alert.alertStyle = .critical
-        alert.addButton(withTitle: "重试")
-        alert.addButton(withTitle: "取消")
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn else { return }
-            self?.performExport(request)
-        }
+        state.editorErrorMessage = "导出失败：\(error.localizedDescription)"
+        reportEditorError(error)
     }
 
     private func reportEditorError(_ error: Error) {

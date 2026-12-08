@@ -68,8 +68,13 @@ final class FeatureAreaStore: ObservableObject {
     @Published private(set) var customKeyActions: [String: LauncherCustomAction]
     @Published private(set) var globalShortcuts: [String: TouchFeatureAPI.KeyboardShortcut]
     @Published private(set) var globalShortcutRegistrationErrors: [String: String] = [:]
+    @Published private(set) var launcherShortcutRegistrationError: String?
+    @Published private(set) var screenshotShortcutRegistrationErrors: [ScreenshotCaptureMode: String] = [:]
     @Published private(set) var panelPresence: [String: FeaturePanelPresence] = [:]
     @Published private(set) var panelStatusText: [String: String] = [:]
+    /// 被注册校验拒绝的插件原因。被拒插件不会出现在 `plugins` / `visiblePlugins` 中，
+    /// 这里把原因同时交给设置页与日志，避免「注册失败被静默丢弃」。
+    @Published private(set) var registrationErrors: [FeatureRegistrationError]
 
     private let preferencesStore: FeaturePreferencesStore
     private let configurationStore: FeatureConfigurationStore
@@ -79,10 +84,7 @@ final class FeatureAreaStore: ObservableObject {
 
     private static let customActionsDefaultsKey = "launcher.custom-key-actions.v1"
     private static let globalShortcutsDefaultsKey = "feature.global-shortcuts.v1"
-    private static let legacyCommandGlobalShortcutDefaultsSeededKey = "feature.global-shortcuts.command-defaults-seeded-v1"
-    private static let previousCommandGlobalShortcutDefaultsSeededKey = "feature.global-shortcuts.command-defaults-seeded-v2"
-    private static let globalShortcutDefaultsSeededKey = "feature.global-shortcuts.option-defaults-seeded-v3"
-    private static let commandGlobalShortcutsNormalizedKey = "feature.global-shortcuts.command-to-option-normalized-v4"
+    private static let cleanedLegacyDefaultsKey = "feature.global-shortcuts.cleaned-legacy-defaults-v5"
     private static let supportedLauncherKeys = [
         "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=",
         "q", "w", "e", "r", "t", "y", "u", "i", "o", "p",
@@ -100,21 +102,29 @@ final class FeatureAreaStore: ObservableObject {
         configurationStore = FeatureConfigurationStore(defaults: defaults)
         self.notificationCenter = notificationCenter
         let loadedPreferences = (try? preferencesStore.load()) ?? .init()
+        // 只有通过注册校验的插件才进入界面列表与快捷键注册；
+        // 同一份判定结果同时决定 registry 的 entries，避免两侧集合/索引不一致。
+        let registrationReport = FeatureRegistry.registrationReport(for: plugins)
+        let acceptedPlugins = registrationReport.acceptedPlugins
+        registrationErrors = registrationReport.errors
         preferences = loadedPreferences
         configurations = configurationStore.load()
         customKeyActions = Self.loadCustomActions(defaults: defaults)
         globalShortcuts = Self.loadGlobalShortcuts(
             defaults: defaults,
-            plugins: plugins,
+            plugins: acceptedPlugins,
             launcherShortcuts: loadedPreferences.shortcuts
         )
 
-        registry = FeatureRegistry(plugins: plugins, preferences: loadedPreferences)
+        registry = FeatureRegistry(plugins: acceptedPlugins, preferences: loadedPreferences)
         let storedOrder = Dictionary(uniqueKeysWithValues: loadedPreferences.order.enumerated().map { ($1, $0) })
-        self.plugins = plugins.sorted {
+        self.plugins = acceptedPlugins.sorted {
             let left = storedOrder[$0.manifest.id] ?? (loadedPreferences.order.count + $0.manifest.defaultOrder)
             let right = storedOrder[$1.manifest.id] ?? (loadedPreferences.order.count + $1.manifest.defaultOrder)
             return left < right
+        }
+        for error in registrationReport.errors {
+            NSLog("功能插件未注册：%@", Self.registrationErrorSummary(for: error))
         }
         Task { [weak self] in await self?.loadStates() }
     }
@@ -123,6 +133,30 @@ final class FeatureAreaStore: ObservableObject {
         plugins.filter {
             !preferences.hidden.contains($0.manifest.id)
                 && !preferences.disabled.contains($0.manifest.id)
+        }
+    }
+
+    /// 注册失败原因的可读描述，供设置页与日志展示。
+    var registrationErrorSummaries: [String] {
+        registrationErrors.map(Self.registrationErrorSummary(for:))
+    }
+
+    static func registrationErrorSummary(for error: FeatureRegistrationError) -> String {
+        switch error {
+        case let .duplicateID(id):
+            return "插件 ID 重复：\(id)"
+        case let .invalidManifest(pluginID, issues):
+            let details = issues.map(\.rawValue).sorted().joined(separator: "、")
+            return "清单校验未通过：\(pluginID)（\(details)）"
+        case let .incompatibleAPIVersion(pluginID, requested):
+            return "接口版本不受支持：\(pluginID)（请求 v\(requested.major)）"
+        case let .minimumHostVersionNotMet(pluginID, minimum, current):
+            return "要求更高的宿主版本：\(pluginID)（需要 "
+                + "\(minimum.major).\(minimum.minor).\(minimum.patch)，当前 "
+                + "\(current.major).\(current.minor).\(current.patch)）"
+        case let .unsupportedRequiredCapabilities(pluginID, requested):
+            let details = requested.map(\.rawValue).sorted().joined(separator: "、")
+            return "缺少必需能力：\(pluginID)（\(details)）"
         }
     }
 
@@ -246,8 +280,10 @@ final class FeatureAreaStore: ObservableObject {
             updateOrder()
         }
         persistOrder()
+        // 用功能 ID 而非索引提交给 registry：本列表可能已过滤掉被拒插件，
+        // 索引口径与 registry 的 entries 不一致会把排序改到别的功能上。
         Task {
-            await registry.move(from: source, to: source < destination ? destination - 1 : destination)
+            await registry.move(sourceID: sourceID, before: destinationID)
         }
     }
 
@@ -303,6 +339,9 @@ final class FeatureAreaStore: ObservableObject {
         if let conflict = plugins.first(where: { self.shortcut(for: $0.manifest.id) == shortcut }) {
             return "与“\(conflict.manifest.name)”的快捷键冲突"
         }
+        if LauncherShortcutPreferences.load(defaults: defaults) == shortcut {
+            return "与启动器呼出快捷键冲突"
+        }
         if let conflict = configurations.screenshot.modeShortcuts.first(where: {
             $0.key != mode && $0.value == shortcut
         }) {
@@ -314,9 +353,33 @@ final class FeatureAreaStore: ObservableObject {
         }
 
         configurations.screenshot.modeShortcuts[mode] = shortcut
+        screenshotShortcutRegistrationErrors.removeValue(forKey: mode)
         try? configurationStore.save(configurations.screenshot)
         notificationCenter.post(name: .screenshotShortcutsDidChange, object: nil)
         return nil
+    }
+
+    func setLauncherShortcutRegistrationError(_ message: String?) {
+        launcherShortcutRegistrationError = message
+    }
+
+    /// 注册失败时恢复已生效的配置，不再次广播注册事件。
+    func restoreGlobalShortcut(_ shortcut: TouchFeatureAPI.KeyboardShortcut, for featureID: String) {
+        globalShortcuts[featureID] = shortcut
+        persistGlobalShortcuts()
+    }
+
+    func restoreScreenshotShortcut(_ shortcut: TouchFeatureAPI.KeyboardShortcut, for mode: ScreenshotCaptureMode) {
+        configurations.screenshot.modeShortcuts[mode] = shortcut
+        try? configurationStore.save(configurations.screenshot)
+    }
+
+    func setScreenshotShortcutRegistrationError(_ message: String?, for mode: ScreenshotCaptureMode) {
+        if let message {
+            screenshotShortcutRegistrationErrors[mode] = message
+        } else {
+            screenshotShortcutRegistrationErrors.removeValue(forKey: mode)
+        }
     }
 
     func updateGlobalShortcut(
@@ -388,12 +451,6 @@ final class FeatureAreaStore: ObservableObject {
         }) {
             return "与“\(conflict.manifest.name)”的快捷键冲突"
         }
-        let previousShortcut = self.shortcut(for: featureID)
-        if let error = synchronizeDefaultGlobalShortcuts(for: [
-            (featureID: featureID, previous: previousShortcut, current: shortcut)
-        ]) {
-            return error
-        }
 
         preferences.shortcuts[featureID] = shortcut
         persist()
@@ -424,12 +481,6 @@ final class FeatureAreaStore: ObservableObject {
         }) {
             let occupiedID = occupiedPlugin.manifest.id
             let occupiedShortcut = shortcut(for: occupiedID)
-            if let error = synchronizeDefaultGlobalShortcuts(for: [
-                (featureID: featureID, previous: sourceShortcut, current: occupiedShortcut),
-                (featureID: occupiedID, previous: occupiedShortcut, current: sourceShortcut)
-            ]) {
-                return error
-            }
             preferences.shortcuts[featureID] = occupiedShortcut
             preferences.shortcuts[occupiedID] = sourceShortcut
             persist()
@@ -458,13 +509,6 @@ final class FeatureAreaStore: ObservableObject {
         })?.manifest.id {
             guard let replacementKey = firstAvailableKey(excluding: normalizedKey) else {
                 return "没有可用于移动原功能的空键位"
-            }
-            let previousShortcut = shortcut(for: occupiedFeatureID)
-            let replacementShortcut = TouchFeatureAPI.KeyboardShortcut(modifiers: [], key: replacementKey)
-            if let error = synchronizeDefaultGlobalShortcuts(for: [
-                (featureID: occupiedFeatureID, previous: previousShortcut, current: replacementShortcut)
-            ]) {
-                return error
             }
             preferences.shortcuts[occupiedFeatureID] = .init(modifiers: [], key: replacementKey)
             persist()
@@ -508,52 +552,6 @@ final class FeatureAreaStore: ObservableObject {
         Task { try? await registry.restoreDefaults(for: featureID) }
     }
 
-    private func synchronizeDefaultGlobalShortcuts(
-        for changes: [(
-            featureID: String,
-            previous: TouchFeatureAPI.KeyboardShortcut,
-            current: TouchFeatureAPI.KeyboardShortcut
-        )]
-    ) -> String? {
-        let activeGlobalShortcutChanges = changes.filter { change in
-            // “清除快捷键”会从字典中移除该项；这是唯一需要保留的
-            // 显式关闭状态。只要全局快捷键仍处于启用状态，功能区键位
-            // 变化后就必须同步成 Option + 新键位。
-            globalShortcuts[change.featureID] != nil
-        }
-        guard !activeGlobalShortcutChanges.isEmpty else { return nil }
-
-        var updatedShortcuts = globalShortcuts
-        for change in activeGlobalShortcutChanges {
-            updatedShortcuts[change.featureID] = defaultGlobalShortcut(for: change.current)
-        }
-
-        for change in activeGlobalShortcutChanges {
-            let shortcut = defaultGlobalShortcut(for: change.current)
-            if let conflict = configurations.screenshot.modeShortcuts.first(where: {
-                $0.value == shortcut
-            }) {
-                return "与“\(conflict.key.settingsTitle)”快捷键冲突"
-            }
-            if let conflict = updatedShortcuts.first(where: {
-                $0.key != change.featureID && $0.value == shortcut
-            }), let plugin = plugins.first(where: { $0.manifest.id == conflict.key }) {
-                return "与“\(plugin.manifest.name)”的快捷键冲突"
-            }
-        }
-
-        globalShortcuts = updatedShortcuts
-        persistGlobalShortcuts()
-        notificationCenter.post(name: .featureGlobalShortcutsDidChange, object: nil)
-        return nil
-    }
-
-    private func defaultGlobalShortcut(
-        for launcherShortcut: TouchFeatureAPI.KeyboardShortcut
-    ) -> TouchFeatureAPI.KeyboardShortcut {
-        .init(modifiers: [.option], key: launcherShortcut.key)
-    }
-
     func perform(_ featureID: String) async {
         guard let plugin = plugins.first(where: { $0.manifest.id == featureID }) else { return }
         guard isEnabled(featureID) else {
@@ -587,6 +585,9 @@ final class FeatureAreaStore: ObservableObject {
             case let .presentPanel(panelFeatureID):
                 notificationCenter.post(name: .presentTouchFeaturePanel, object: panelFeatureID)
             case .completed:
+                if featureID == FeatureConfigurationStore.screenshotID {
+                    notificationCenter.post(name: .touchScreenshotDidComplete, object: nil)
+                }
                 break
             }
         } catch FeatureRegistryError.unavailable(state: let state) {
@@ -596,13 +597,27 @@ final class FeatureAreaStore: ObservableObject {
                 openSettings(for: featureID)
             }
         } catch {
-            // The registry owns and publishes the isolated failure state below.
+            // 失败状态由 registry 写入并由卡片/设置页呈现；这里补日志，避免异常被静默吞掉。
+            NSLog("功能执行失败 %@：%@", featureID, error.localizedDescription)
         }
         await refreshStates()
     }
 
     func retry(_ featureID: String) async {
         try? await registry.retry(id: featureID)
+        await refreshStates()
+    }
+
+    func refreshRestrictedPlugins() async {
+        var ids = Set<String>([FeatureConfigurationStore.screenshotID])
+        for (id, state) in states {
+            if case .restricted = state {
+                ids.insert(id)
+            }
+        }
+        for id in ids {
+            try? await registry.retry(id: id)
+        }
         await refreshStates()
     }
 
@@ -751,80 +766,32 @@ final class FeatureAreaStore: ObservableObject {
             shortcuts = [:]
         }
 
-        let wasSeededByCommandDefaults = defaults.bool(
-            forKey: legacyCommandGlobalShortcutDefaultsSeededKey
-        ) || defaults.bool(forKey: previousCommandGlobalShortcutDefaultsSeededKey)
-        if !defaults.bool(forKey: globalShortcutDefaultsSeededKey) || wasSeededByCommandDefaults {
-            var occupied = Set(shortcuts.values)
+        // 清理旧版本自动生成的默认全局快捷键（Option + 1~0 / Command + 1~0 等）。
+        // 用户显式自定义的快捷键将予以保留。
+        if !defaults.bool(forKey: cleanedLegacyDefaultsKey) {
+            var didClean = false
             for plugin in plugins {
-                let key = launcherShortcuts[plugin.manifest.id]?.key
-                    ?? plugin.manifest.defaultShortcut.key
-                guard !key.isEmpty else { continue }
-                let desiredShortcut = TouchFeatureAPI.KeyboardShortcut(
-                    modifiers: [.option],
-                    key: key
-                )
-                let legacyShortcut = TouchFeatureAPI.KeyboardShortcut(
-                    modifiers: [.command],
-                    key: plugin.manifest.defaultShortcut.key
-                )
-                let existingShortcut = shortcuts[plugin.manifest.id]
-                let replacesLegacyDefault = wasSeededByCommandDefaults
-                    && existingShortcut == legacyShortcut
-                    && desiredShortcut != legacyShortcut
-                guard existingShortcut == nil || replacesLegacyDefault else {
-                    continue
+                let id = plugin.manifest.id
+                guard let existing = shortcuts[id] else { continue }
+                let defaultSingleKey = plugin.manifest.defaultShortcut.key
+                let currentLauncherKey = launcherShortcuts[id]?.key ?? defaultSingleKey
+                let isLegacyAutoOption = existing.modifiers == [.option] && (existing.key == defaultSingleKey || existing.key == currentLauncherKey)
+                let isLegacyAutoCommand = existing.modifiers == [.command]
+                if isLegacyAutoOption || isLegacyAutoCommand {
+                    shortcuts.removeValue(forKey: id)
+                    didClean = true
                 }
-                if let existingShortcut {
-                    occupied.remove(existingShortcut)
-                }
-                guard !occupied.contains(desiredShortcut),
-                      (try? HotKeyMapping.carbonValue(for: desiredShortcut)) != nil else {
-                    if let existingShortcut {
-                        occupied.insert(existingShortcut)
-                    }
-                    continue
-                }
-                shortcuts[plugin.manifest.id] = desiredShortcut
-                occupied.insert(desiredShortcut)
             }
-            if let data = try? JSONEncoder().encode(shortcuts) {
+            if didClean, let data = try? JSONEncoder().encode(shortcuts) {
                 defaults.set(data, forKey: globalShortcutsDefaultsKey)
-                defaults.set(true, forKey: globalShortcutDefaultsSeededKey)
+            } else if shortcuts.isEmpty {
+                defaults.removeObject(forKey: globalShortcutsDefaultsKey)
             }
-            if wasSeededByCommandDefaults {
-                defaults.removeObject(forKey: legacyCommandGlobalShortcutDefaultsSeededKey)
-                defaults.removeObject(forKey: previousCommandGlobalShortcutDefaultsSeededKey)
-            }
-        }
-
-        if !defaults.bool(forKey: commandGlobalShortcutsNormalizedKey) {
-            var occupied = Set(shortcuts.values)
-            var didNormalize = false
-            for plugin in plugins {
-                guard let existingShortcut = shortcuts[plugin.manifest.id],
-                      existingShortcut.modifiers.contains(.command) else {
-                    continue
-                }
-
-                let defaultShortcut = TouchFeatureAPI.KeyboardShortcut(
-                    modifiers: [.option],
-                    key: launcherShortcuts[plugin.manifest.id]?.key
-                        ?? plugin.manifest.defaultShortcut.key
-                )
-                occupied.remove(existingShortcut)
-                guard !occupied.contains(defaultShortcut) else {
-                    occupied.insert(existingShortcut)
-                    continue
-                }
-                shortcuts[plugin.manifest.id] = defaultShortcut
-                occupied.insert(defaultShortcut)
-                didNormalize = true
-            }
-            if didNormalize, let data = try? JSONEncoder().encode(shortcuts) {
-                defaults.set(data, forKey: globalShortcutsDefaultsKey)
-            }
-            defaults.set(true, forKey: commandGlobalShortcutsNormalizedKey)
+            defaults.removeObject(forKey: "feature.global-shortcuts.command-defaults-seeded-v1")
+            defaults.removeObject(forKey: "feature.global-shortcuts.command-defaults-seeded-v2")
+            defaults.removeObject(forKey: "feature.global-shortcuts.option-defaults-seeded-v3")
+            defaults.removeObject(forKey: "feature.global-shortcuts.command-to-option-normalized-v4")
+            defaults.set(true, forKey: cleanedLegacyDefaultsKey)
         }
 
         return shortcuts.filter {
@@ -856,6 +823,7 @@ extension Notification.Name {
         "me.touch.screenshot.shortcuts-did-change"
     )
     static let presentTouchFeaturePanel = Notification.Name("me.touch.present-feature-panel")
+    static let touchScreenshotDidComplete = Notification.Name("me.touch.screenshot.did-complete")
     static let startTouchFocusSession = Notification.Name("me.touch.start-focus-session")
     static let featureGlobalShortcutsDidChange = Notification.Name(
         "me.touch.feature-global-shortcuts-did-change"

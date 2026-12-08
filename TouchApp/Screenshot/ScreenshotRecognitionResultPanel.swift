@@ -1,6 +1,7 @@
 import AppKit
 import ScreenshotFeature
 import SwiftUI
+import TouchCore
 
 @MainActor
 enum ScreenshotRecognitionPresentation: Equatable {
@@ -12,12 +13,17 @@ enum ScreenshotRecognitionPresentation: Equatable {
 protocol ScreenshotRecognitionPresenting: AnyObject {
     typealias RetryAction = @MainActor () async throws -> ScreenshotRecognitionResult
 
+    var hasVisiblePanels: Bool { get }
     func present(
         artifact: ScreenshotArtifact,
         presentation: ScreenshotRecognitionPresentation,
         retry: @escaping RetryAction
     )
     func dismiss()
+}
+
+extension ScreenshotRecognitionPresenting {
+    var hasVisiblePanels: Bool { false }
 }
 
 enum ScreenshotRecognitionErrorMessage {
@@ -54,6 +60,10 @@ final class ScreenshotRecognitionResultPanel: ScreenshotRecognitionPresenting {
     private let pathsProvider: PathsProvider
     private var controllers: [UUID: ScreenshotRecognitionWindowController] = [:]
 
+    var hasVisiblePanels: Bool {
+        controllers.values.contains { $0.window?.isVisible == true }
+    }
+
     init(pathsProvider: @escaping PathsProvider = { try ScreenshotFeaturePaths.applicationSupport() }) {
         self.pathsProvider = pathsProvider
     }
@@ -84,7 +94,8 @@ final class ScreenshotRecognitionResultPanel: ScreenshotRecognitionPresenting {
                     }
                     NSWorkspace.shared.open(url)
                 } catch {
-                    Self.showError(message: "无法查看原图：\(error.localizedDescription)")
+                    NSSound.beep()
+                    NSLog("Unable to open original image: %@", error.localizedDescription)
                 }
             }
         )
@@ -111,26 +122,9 @@ final class ScreenshotRecognitionResultPanel: ScreenshotRecognitionPresenting {
     }
 
     private static func confirmAndOpen(_ url: URL) {
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = "是否打开二维码链接？"
-        alert.informativeText = url.absoluteString
-        alert.addButton(withTitle: "打开")
-        alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        guard NSWorkspace.shared.open(url) else {
-            showError(message: "无法打开这个链接。")
-            return
+        if !NSWorkspace.shared.open(url) {
+            copyToPasteboard(url.absoluteString)
         }
-    }
-
-    private static func showError(message: String) {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "文字识别"
-        alert.informativeText = message
-        alert.addButton(withTitle: "知道了")
-        alert.runModal()
     }
 }
 
@@ -246,12 +240,13 @@ private final class ScreenshotRecognitionWindowController: NSWindowController, N
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
+        panel.hidesOnDeactivate = false
         panel.isMovableByWindowBackground = false
         panel.contentViewController = NSHostingController(
             rootView: ScreenshotRecognitionResultView(model: model)
         )
-        installWindowTopDragRegion(in: panel)
-        panel.center()
+        installWindowTopDragRegion(in: panel, height: 32, leadingInset: 68)
+        TouchScreenPlacement.center(panel)
 
         super.init(window: panel)
         panel.delegate = self
@@ -281,8 +276,12 @@ private final class ScreenshotRecognitionNSPanel: NSPanel {
 
 private struct ScreenshotRecognitionResultView: View {
     @ObservedObject var model: ScreenshotRecognitionPanelModel
+    @State private var pendingBarcodeURLConfirmation: UUID?
+    @State private var retrySpinning = false
 
-    private let accent = Color(red: 0.13, green: 0.52, blue: 0.96)
+    /// 该窗口固定为深色界面，强调色取当前主题家族的深色版本。
+    private let accent = ThemeRegistry.shared
+        .definition(for: ThemeStore.persistedTheme().darkVariant).interactiveAccent.color
     private let panelBackground = Color(nsColor: NSColor(
         calibratedRed: 0.075,
         green: 0.085,
@@ -332,9 +331,15 @@ private struct ScreenshotRecognitionResultView: View {
             }
             Spacer()
             if model.isRetrying {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(.white.opacity(0.75))
+                Circle()
+                    .trim(from: 0.16, to: 0.84)
+                    .stroke(Color.white.opacity(0.75), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .frame(width: 15, height: 15)
+                    .rotationEffect(.degrees(retrySpinning ? 360 : 0))
+                    .animation(.linear(duration: 0.85).repeatForever(autoreverses: false), value: retrySpinning)
+                    .onAppear { retrySpinning = true }
+                    .onDisappear { retrySpinning = false }
+                    .accessibilityHidden(true)
             }
         }
         .padding(.leading, 58)
@@ -411,10 +416,27 @@ private struct ScreenshotRecognitionResultView: View {
                         .foregroundStyle(.white.opacity(0.82))
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if let url = safeURL(for: barcode) {
-                        RecognitionActionButton(title: "打开", symbol: "arrow.up.right") {
-                            model.onOpenURL(url)
-                        }
+                        if pendingBarcodeURLConfirmation == barcode.id {
+                            HStack(spacing: 6) {
+                                RecognitionActionButton(title: "取消", symbol: "xmark") {
+                                    pendingBarcodeURLConfirmation = nil
+                                }
+                                RecognitionActionButton(title: "确认打开", symbol: "arrow.up.right", isPrimary: true) {
+                                    pendingBarcodeURLConfirmation = nil
+                                    model.onOpenURL(url)
+                                }
+                                .accessibilityIdentifier("screenshot.recognition.confirmOpenURL")
+                            }
+                        } else {
+                            RecognitionActionButton(title: "打开", symbol: "arrow.up.right") {
+                                if FeatureConfigurationStore().load().screenshot.ocr.confirmsBeforeOpeningQRCode {
+                                    pendingBarcodeURLConfirmation = barcode.id
+                                } else {
+                                    model.onOpenURL(url)
+                                }
+                            }
                             .accessibilityIdentifier("screenshot.recognition.openURL")
+                        }
                     } else {
                         RecognitionActionButton(title: "复制", symbol: "doc.on.doc") {
                             model.onCopy(barcode.payload)
@@ -528,7 +550,8 @@ private struct RecognitionActionButton: View {
                 .frame(height: 30)
                 .background(
                     isPrimary
-                        ? Color(red: 0.13, green: 0.52, blue: 0.96)
+                        ? ThemeRegistry.shared
+                            .definition(for: ThemeStore.persistedTheme().darkVariant).interactiveAccent.color
                         : Color.white.opacity(0.065),
                     in: Capsule()
                 )
@@ -539,5 +562,94 @@ private struct RecognitionActionButton: View {
                 }
         }
         .buttonStyle(.plain)
+    }
+}
+
+struct ScreenshotRecentArtifactsView: View {
+    @Environment(\.dismiss) private var dismiss
+    let coordinator: ScreenshotCoordinator
+    let theme: ThemeDefinition
+    @State private var artifacts: [ScreenshotArtifact] = []
+    @State private var message: String?
+    @State private var isLoading = false
+    @State private var isPerformingAction = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("最近截图").font(.system(size: 18, weight: .semibold)).foregroundStyle(theme.text.primary.color)
+                Spacer()
+                Button("刷新") { Task { await load() } }.disabled(isLoading || isPerformingAction)
+                Button("关闭") { dismiss() }
+            }
+            .buttonStyle(.plain).foregroundStyle(theme.interactiveAccent.color)
+            Text("显示最近 20 张截图。关闭历史时，本次运行的截图仍可在这里找回。")
+                .font(.system(size: 12)).foregroundStyle(theme.text.secondary.color)
+            if let message {
+                Text(message).font(.system(size: 12)).foregroundStyle(theme.text.secondary.color)
+                    .accessibilityIdentifier("screenshot.recent.feedback")
+            }
+            if isLoading { Text("正在读取…").foregroundStyle(theme.text.secondary.color) }
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    if artifacts.isEmpty && !isLoading {
+                        Text("暂无截图").foregroundStyle(theme.text.weak.color).padding(30)
+                    }
+                    ForEach(artifacts) { artifact in
+                        HStack(spacing: 14) {
+                            if let image = preview(artifact) {
+                                Image(nsImage: image).resizable().scaledToFit().frame(width: 110, height: 70)
+                            } else {
+                                Image(systemName: "photo").foregroundStyle(theme.text.weak.color).frame(width: 110, height: 70)
+                            }
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(artifact.createdAt.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.system(size: 12, weight: .medium)).foregroundStyle(theme.text.primary.color)
+                                Text("\(Int(artifact.pixelSize.width)) × \(Int(artifact.pixelSize.height)) 像素")
+                                    .font(.system(size: 11)).foregroundStyle(theme.text.secondary.color)
+                                HStack(spacing: 14) {
+                                    Button("标注") { perform { try coordinator.recentScreenshotActions().annotate?(artifact) } }
+                                    Button("复制") { perform { try coordinator.recentScreenshotActions().copy?(artifact) } }
+                                    if coordinator.recentScreenshotActions().pin != nil {
+                                        Button("钉住") { perform { try coordinator.recentScreenshotActions().pin?(artifact) } }
+                                    }
+                                    Button("保存") { perform { try await coordinator.recentScreenshotActions().save?(artifact) } }
+                                }
+                                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(theme.interactiveAccent.color)
+                                .disabled(isPerformingAction)
+                            }
+                            Spacer()
+                        }
+                        .padding(12).background(theme.card.fill.color, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+        }
+        .padding(22).frame(width: 560, height: 470)
+        .background(theme.panel.fallback.color)
+        .task { await load() }
+        .accessibilityIdentifier("screenshot.recent.list")
+    }
+
+    private func preview(_ artifact: ScreenshotArtifact) -> NSImage? {
+        guard let paths = try? ScreenshotFeaturePaths.applicationSupport(),
+              let url = try? paths.resolve(relativePath: artifact.thumbnailRelativePath ?? artifact.relativePath) else { return nil }
+        return NSImage(contentsOf: url)
+    }
+
+    @MainActor private func load() async {
+        isLoading = true
+        defer { isLoading = false }
+        do { artifacts = try await coordinator.recentScreenshots(); message = nil }
+        catch { message = "读取失败：\(ScreenshotRecognitionErrorMessage.text(for: error))，请点击刷新重试。" }
+    }
+
+    private func perform(_ action: @escaping @MainActor () async throws -> Void) {
+        isPerformingAction = true
+        Task { @MainActor in
+            defer { isPerformingAction = false }
+            do { try await action(); message = "操作完成" }
+            catch { message = "操作失败：\(ScreenshotRecognitionErrorMessage.text(for: error))，图片仍保留，可以重试。" }
+        }
     }
 }

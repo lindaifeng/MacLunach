@@ -4,10 +4,12 @@ import ScreenshotFeature
 
 @MainActor
 protocol ScreenshotPinPresenting: AnyObject {
+    var hasVisiblePins: Bool { get }
     func pin(_ artifact: ScreenshotArtifact, preferredFrame: CGRect?) throws
 }
 
 extension ScreenshotPinPresenting {
+    var hasVisiblePins: Bool { false }
     func pin(_ artifact: ScreenshotArtifact) throws {
         try pin(artifact, preferredFrame: nil)
     }
@@ -145,6 +147,10 @@ final class ScreenshotPinWindowManager: NSObject, ScreenshotPinPresenting {
     private let configurationProvider: ConfigurationProvider
     private var controllers: [UUID: ScreenshotPinWindowController] = [:]
 
+    var hasVisiblePins: Bool {
+        controllers.values.contains { $0.window?.isVisible == true }
+    }
+
     init(
         pathsProvider: @escaping PathsProvider = { try ScreenshotFeaturePaths.applicationSupport() },
         configurationProvider: @escaping ConfigurationProvider = { .init() }
@@ -154,6 +160,11 @@ final class ScreenshotPinWindowManager: NSObject, ScreenshotPinPresenting {
     }
 
     func pin(_ artifact: ScreenshotArtifact, preferredFrame: CGRect?) throws {
+        if let existing = controllers[artifact.id] {
+            existing.showWindow(nil)
+            existing.window?.orderFrontRegardless()
+            return
+        }
         let imageURL = try pathsProvider().resolve(relativePath: artifact.relativePath)
         guard let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
               let image = CGImageSourceCreateImageAtIndex(
@@ -183,6 +194,8 @@ private final class ScreenshotPinWindowController: NSWindowController, NSWindowD
     let artifactID: UUID
     var onClose: ((UUID) -> Void)?
 
+    private let sourcePixelSize: CGSize
+    private var previousBackingScale: CGFloat
     private var layout: ScreenshotPinLayout
     private weak var pinContentView: ScreenshotPinContentView?
     private var isApplyingSize = false
@@ -198,6 +211,8 @@ private final class ScreenshotPinWindowController: NSWindowController, NSWindowD
         let targetScreen = Self.targetScreen(for: preferredFrame)
         let backingScale = targetScreen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
         let sourcePixelSize = CGSize(width: image.width, height: image.height)
+        self.sourcePixelSize = sourcePixelSize
+        self.previousBackingScale = backingScale
         let logicalSize = ScreenshotPinImageMetrics.nativePointSize(
             pixelSize: sourcePixelSize,
             backingScale: backingScale
@@ -252,6 +267,8 @@ private final class ScreenshotPinWindowController: NSWindowController, NSWindowD
         pinContentView = contentView
         panel.delegate = self
         contentView.onClose = { [weak panel] in panel?.close() }
+        contentView.onNativeScale = { [weak self] in self?.restoreNativeScale() }
+        contentView.onFitToScreen = { [weak self] in self?.fitToScreen() }
         contentView.onScaleChanged = { [weak self] value, anchor in
             self?.applyScale(value, anchorInContent: anchor)
         }
@@ -307,7 +324,31 @@ private final class ScreenshotPinWindowController: NSWindowController, NSWindowD
         isApplyingSize = false
     }
 
+    private func restoreNativeScale() {
+        guard let panel = window else { return }
+        layout = ScreenshotPinLayout(baseImageSize: ScreenshotPinImageMetrics.nativePointSize(
+            pixelSize: sourcePixelSize, backingScale: panel.backingScaleFactor))
+        pinContentView?.resetScale()
+        applyScale(1, anchorInContent: CGPoint(x: panel.frame.width / 2, y: panel.frame.height / 2))
+        pinContentView?.updateContentsScale()
+    }
+
+    private func fitToScreen() {
+        guard let panel = window else { return }
+        let native = ScreenshotPinImageMetrics.nativePointSize(pixelSize: sourcePixelSize, backingScale: panel.backingScaleFactor)
+        let available = panel.screen?.visibleFrame.size ?? native
+        let fit = min(1, (available.width - 40) / max(1, native.width), (available.height - 40) / max(1, native.height))
+        layout = ScreenshotPinLayout(baseImageSize: CGSize(width: native.width * fit, height: native.height * fit))
+        pinContentView?.resetScale()
+        applyScale(1, anchorInContent: CGPoint(x: panel.frame.width / 2, y: panel.frame.height / 2))
+    }
+
     private func refreshForCurrentScreen() {
+        guard let panel = window else { return }
+        let wasNative = ScreenshotPinImageMetrics.matchesSourcePixels(renderedPointSize: panel.frame.size,
+            sourcePixelSize: sourcePixelSize, backingScale: previousBackingScale)
+        previousBackingScale = panel.backingScaleFactor
+        if wasNative { restoreNativeScale() }
         pinContentView?.updateContentsScale()
     }
 
@@ -372,8 +413,9 @@ private final class ScreenshotPinWindowController: NSWindowController, NSWindowD
     }
 
     private static func targetScreen(for preferredFrame: CGRect?) -> NSScreen? {
-        guard let preferredFrame else { return NSScreen.main }
-        return NSScreen.screens.first(where: { $0.frame.intersects(preferredFrame) }) ?? NSScreen.main
+        guard let preferredFrame else { return TouchScreenPlacement.mouseScreen }
+        return NSScreen.screens.first(where: { $0.frame.intersects(preferredFrame) })
+            ?? TouchScreenPlacement.mouseScreen
     }
 
     private static func pixelAlignedFrame(_ frame: CGRect, on screen: NSScreen?) -> CGRect {
@@ -393,7 +435,13 @@ private final class ScreenshotPinWindowController: NSWindowController, NSWindowD
         guard source.width > 0, source.height > 0 else {
             return CGSize(width: 320, height: 200)
         }
-        let maximum = CGSize(width: 720, height: 520)
+        // 使用当前主屏幕可见区域的 75% 而非硬编码小值，避免大截图因缩放 >50%
+        // 经过线性插值后文字和细线模糊。屏幕不可用时回退到保守的默认值。
+        let screenFrame = NSScreen.main?.visibleFrame
+        let maximum = CGSize(
+            width: max(720, (screenFrame?.width ?? 1440) * 0.75),
+            height: max(520, (screenFrame?.height ?? 900) * 0.75)
+        )
         let scale = min(1, maximum.width / source.width, maximum.height / source.height)
         return CGSize(
             width: max(ScreenshotPinLayout.minimumImageSize.width, source.width * scale),
@@ -411,6 +459,8 @@ private final class ScreenshotPinPanel: NSPanel {
 @MainActor
 private final class ScreenshotPinContentView: NSView {
     var onScaleChanged: ((Double, CGPoint) -> Void)?
+    var onNativeScale: (() -> Void)?
+    var onFitToScreen: (() -> Void)?
     var onClose: (() -> Void)?
 
     private let imageView: ScreenshotPinImageView
@@ -418,6 +468,7 @@ private final class ScreenshotPinContentView: NSView {
     private var currentScale = 1.0
     private var contextMenuPanel: NSPanel?
     private var contextMenuEventMonitor: Any?
+    private var contextMenuObserverTokens: [NSObjectProtocol] = []
 
     init(image: CGImage, logicalSize: CGSize, initialOpacity: Double) {
         imageView = ScreenshotPinImageView(image: image, logicalSize: logicalSize)
@@ -433,6 +484,8 @@ private final class ScreenshotPinContentView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func resetScale() { currentScale = 1 }
 
     func updateContentsScale() {
         imageView.updateContentsScale()
@@ -507,7 +560,7 @@ private final class ScreenshotPinContentView: NSView {
         dismissContextMenu()
         guard let hostWindow = window else { return }
 
-        let menuSize = CGSize(width: 154, height: 78)
+        let menuSize = CGSize(width: 190, height: 156)
         let clickOnScreen = hostWindow.convertPoint(toScreen: event.locationInWindow)
         let screen = NSScreen.screens.first(where: { $0.frame.contains(clickOnScreen) }) ?? hostWindow.screen
         let visibleFrame = screen?.visibleFrame ?? hostWindow.frame
@@ -522,6 +575,8 @@ private final class ScreenshotPinContentView: NSView {
             defer: false
         )
         let menuView = ScreenshotPinContextMenuView(frame: CGRect(origin: .zero, size: menuSize))
+        menuView.onNativeScale = { [weak self] in self?.dismissContextMenu(); self?.onNativeScale?() }
+        menuView.onFitToScreen = { [weak self] in self?.dismissContextMenu(); self?.onFitToScreen?() }
         menuView.onCopy = { [weak self] in
             guard let self else { return }
             dismissContextMenu()
@@ -536,11 +591,13 @@ private final class ScreenshotPinContentView: NSView {
         }
         menuView.onDismiss = { [weak self] in self?.dismissContextMenu() }
 
+        menuPanel.setAccessibilityIdentifier("screenshot.pin.menu")
         menuPanel.contentView = menuView
         menuPanel.level = .popUpMenu
         menuPanel.backgroundColor = .clear
         menuPanel.isOpaque = false
         menuPanel.hasShadow = true
+        menuPanel.isMovableByWindowBackground = false
         menuPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         contextMenuPanel = menuPanel
         contextMenuEventMonitor = NSEvent.addLocalMonitorForEvents(
@@ -551,11 +608,26 @@ private final class ScreenshotPinContentView: NSView {
                 dismissContextMenu()
                 return nil
             }
-            if let eventWindow = monitoredEvent.window, eventWindow !== menuPanel {
+            if monitoredEvent.window !== menuPanel {
                 dismissContextMenu()
             }
             return monitoredEvent
         }
+        let center = NotificationCenter.default
+        contextMenuObserverTokens.append(center.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: menuPanel,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dismissContextMenu() }
+        })
+        contextMenuObserverTokens.append(center.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: NSApp,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dismissContextMenu() }
+        })
         menuPanel.makeKeyAndOrderFront(nil)
         menuPanel.makeFirstResponder(menuView)
     }
@@ -565,6 +637,10 @@ private final class ScreenshotPinContentView: NSView {
             NSEvent.removeMonitor(contextMenuEventMonitor)
             self.contextMenuEventMonitor = nil
         }
+        for token in contextMenuObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        contextMenuObserverTokens.removeAll()
         contextMenuPanel?.orderOut(nil)
         contextMenuPanel = nil
     }
@@ -584,12 +660,17 @@ private final class ScreenshotPinContextMenuPanel: NSPanel {
 
 @MainActor
 private final class ScreenshotPinContextMenuView: NSView {
+    private let theme = ThemeRegistry.shared.definition(for: ThemeStore().theme)
     var onCopy: (() -> Void)?
+    var onNativeScale: (() -> Void)?
+    var onFitToScreen: (() -> Void)?
     var onClose: (() -> Void)?
     var onDismiss: (() -> Void)?
 
     private enum Row: Int {
         case copy
+        case nativeScale
+        case fitToScreen
         case close
     }
 
@@ -606,12 +687,16 @@ private final class ScreenshotPinContextMenuView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.075, alpha: 0.91).cgColor
+        layer?.backgroundColor = theme.panel.fallback.nsColor.cgColor
         layer?.cornerRadius = 10
-        layer?.borderWidth = 0.7
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
         layer?.masksToBounds = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.menu)
         setAccessibilityLabel("钉图菜单")
+        setAccessibilityCustomActions([
+            NSAccessibilityCustomAction(name: "原始比例 100%", target: self, selector: #selector(accessibilityNativeScale)),
+            NSAccessibilityCustomAction(name: "适合当前屏幕", target: self, selector: #selector(accessibilityFitToScreen))
+        ])
     }
 
     required init?(coder: NSCoder) { nil }
@@ -640,30 +725,53 @@ private final class ScreenshotPinContextMenuView: NSView {
     override func mouseUp(with event: NSEvent) {
         switch row(at: convert(event.locationInWindow, from: nil)) {
         case .copy: onCopy?()
+        case .nativeScale: onNativeScale?()
+        case .fitToScreen: onFitToScreen?()
         case .close: onClose?()
         case nil: onDismiss?()
         }
     }
 
+    @objc private func accessibilityNativeScale() -> Bool {
+        guard let onNativeScale else { return false }
+        onNativeScale()
+        return true
+    }
+    @objc private func accessibilityFitToScreen() -> Bool {
+        guard let onFitToScreen else { return false }
+        onFitToScreen()
+        return true
+    }
+
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 {
-            onDismiss?()
-        } else {
-            super.keyDown(with: event)
+        switch event.keyCode {
+        case 53: onDismiss?()
+        case 125: hoveredRow = Row(rawValue: ((hoveredRow?.rawValue ?? -1) + 1) % 4)
+        case 126: hoveredRow = Row(rawValue: ((hoveredRow?.rawValue ?? 0) + 3) % 4)
+        case 36, 76:
+            switch hoveredRow ?? .copy {
+            case .copy: onCopy?()
+            case .nativeScale: onNativeScale?()
+            case .fitToScreen: onFitToScreen?()
+            case .close: onClose?()
+            }
+        default: super.keyDown(with: event)
         }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        let rowHeight = bounds.height / 2
+        let rowHeight = bounds.height / 4
         if let hoveredRow {
             let highlight = CGRect(x: 5, y: CGFloat(hoveredRow.rawValue) * rowHeight + 4, width: bounds.width - 10, height: rowHeight - 8)
-            NSColor.white.withAlphaComponent(0.11).setFill()
+            theme.shortcut.fill.nsColor.setFill()
             NSBezierPath(roundedRect: highlight, xRadius: 6, yRadius: 6).fill()
         }
         NSColor.white.withAlphaComponent(0.10).setFill()
         NSRect(x: 12, y: rowHeight, width: bounds.width - 24, height: 0.7).fill()
         drawTitle("复制", row: .copy)
+        drawTitle("原始比例 100%", row: .nativeScale)
+        drawTitle("适合当前屏幕", row: .fitToScreen)
         drawTitle("关闭钉图", row: .close)
     }
 
@@ -673,10 +781,10 @@ private final class ScreenshotPinContextMenuView: NSView {
         paragraph.lineBreakMode = .byTruncatingTail
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.92),
+            .foregroundColor: theme.text.primary.nsColor,
             .paragraphStyle: paragraph
         ]
-        let rowHeight = bounds.height / 2
+        let rowHeight = bounds.height / 4
         let textRect = CGRect(
             x: 14,
             y: CGFloat(row.rawValue) * rowHeight + (rowHeight - 17) / 2,
@@ -688,7 +796,7 @@ private final class ScreenshotPinContextMenuView: NSView {
 
     private func row(at point: CGPoint) -> Row? {
         guard bounds.contains(point) else { return nil }
-        return point.y < bounds.height / 2 ? .copy : .close
+        return Row(rawValue: min(3, max(0, Int(point.y / (bounds.height / 4)))))
     }
 }
 
@@ -769,11 +877,9 @@ private final class PinOpacityControl: NSView {
     }
 }
 
-/// 在视图当前的 Retina backing buffer 中直接重绘原始 `CGImage`。
-///
-/// 不能仅把图片放进 `CALayer.contents` 后交给图层拉伸：窗口实时缩放时图层可能复用较低分辨率的
-/// 中间表面，导致文字和细线明显发糊。这里让 AppKit 按当前屏幕 scale 创建绘制缓冲，再由
-/// Core Graphics 从原始像素重采样；原生像素大小时完全关闭插值，放大/缩小时使用高质量插值。
+/// 直接把原始 `CGImage` 交给最终合成图层，避免 AppKit 先创建一张视图 backing bitmap，
+/// 再由 WindowServer 对该中间位图做第二次缩放。后者在非 Retina 屏幕或窗口恰好跨屏时会把
+/// 文字边缘软化，即使源图和窗口实际都是 1:1 像素。
 @MainActor
 private final class ScreenshotPinImageView: NSView {
     private let image: CGImage
@@ -784,10 +890,8 @@ private final class ScreenshotPinImageView: NSView {
         self.logicalSize = logicalSize
         super.init(frame: .zero)
         wantsLayer = true
-        layerContentsRedrawPolicy = .onSetNeedsDisplay
-        layer?.drawsAsynchronously = false
-        layer?.allowsEdgeAntialiasing = false
-        layer?.backgroundColor = NSColor.clear.cgColor
+        layerContentsRedrawPolicy = .never
+        configureLayer()
         identifier = NSUserInterfaceItemIdentifier("screenshot.pin.image")
         setAccessibilityLabel("钉住的高清截图")
         setAccessibilityHelp("原始分辨率 \(image.width) × \(image.height) 像素")
@@ -801,41 +905,45 @@ private final class ScreenshotPinImageView: NSView {
     }
 
     func updateContentsScale() {
-        layer?.contentsScale = window?.backingScaleFactor
+        guard let layer else { return }
+        layer.contentsScale = window?.backingScaleFactor
             ?? window?.screen?.backingScaleFactor
             ?? NSScreen.main?.backingScaleFactor
             ?? 2
-        needsDisplay = true
+        updateSampling(on: layer)
     }
 
     override func layout() {
         super.layout()
-        needsDisplay = true
+        if let layer {
+            updateSampling(on: layer)
+        }
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let context = NSGraphicsContext.current?.cgContext else { return }
-        let backingScale = layer?.contentsScale
-            ?? window?.backingScaleFactor
-            ?? NSScreen.main?.backingScaleFactor
-            ?? 2
+    private func configureLayer() {
+        guard let layer else { return }
+        layer.contents = image
+        layer.contentsGravity = .resize
+        layer.drawsAsynchronously = false
+        layer.allowsEdgeAntialiasing = false
+        layer.backgroundColor = NSColor.clear.cgColor
+        updateContentsScale()
+    }
+
+    private func updateSampling(on layer: CALayer) {
         let samplingMode = ScreenshotPinImageMetrics.samplingMode(
             sourcePixelSize: CGSize(width: image.width, height: image.height),
             renderedPointSize: bounds.size,
-            backingScale: backingScale
+            backingScale: layer.contentsScale
         )
-
-        context.saveGState()
         switch samplingMode {
         case .nativePixels:
-            context.interpolationQuality = .none
-            context.setShouldAntialias(false)
+            layer.minificationFilter = .nearest
+            layer.magnificationFilter = .nearest
         case .scaled:
-            context.interpolationQuality = .high
-            context.setShouldAntialias(true)
+            layer.minificationFilter = .linear
+            layer.magnificationFilter = .linear
         }
-        context.draw(image, in: bounds)
-        context.restoreGState()
     }
 
     @discardableResult

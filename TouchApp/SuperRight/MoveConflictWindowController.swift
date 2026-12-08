@@ -10,6 +10,7 @@ final class MoveConflictWindowController: NSObject, NSWindowDelegate {
     private let onCancel: (MoveConflictRequest) -> Void
     private var request: MoveConflictRequest?
     private var isDismissing = false
+    private var isSubmitting = false
 
     init(
         themeStore: ThemeStore,
@@ -20,7 +21,7 @@ final class MoveConflictWindowController: NSObject, NSWindowDelegate {
         self.onResolve = onResolve
         self.onCancel = onCancel
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 330),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 344),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -36,19 +37,21 @@ final class MoveConflictWindowController: NSObject, NSWindowDelegate {
         panel.level = .floating
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
-        panel.contentMinSize = NSSize(width: 420, height: 300)
-        panel.contentMaxSize = NSSize(width: 520, height: 390)
+        panel.contentMinSize = NSSize(width: 420, height: 316)
+        panel.contentMaxSize = NSSize(width: 520, height: 404)
     }
 
     func show(_ request: MoveConflictRequest, errorMessage: String? = nil) {
         self.request = request
         isDismissing = false
+        isSubmitting = false
         panel.contentView = NSHostingView(
             rootView: MoveConflictWindowView(
                 request: request,
                 errorMessage: errorMessage,
                 onResolve: { [weak self] resolution in
-                    guard let self, let request = self.request else { return }
+                    guard let self, !self.isSubmitting, let request = self.request else { return }
+                    self.isSubmitting = true
                     self.onResolve(request, resolution)
                 },
                 onCancel: { [weak self] in
@@ -57,16 +60,21 @@ final class MoveConflictWindowController: NSObject, NSWindowDelegate {
             )
             .environmentObject(themeStore)
         )
+        installWindowTopDragRegion(in: panel, height: 28, leadingInset: 68)
         panel.center()
         // 仅在 Finder 报告冲突时前置，正常剪切和无冲突移动完全不激活主应用。
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        presentFeaturePanelWindow(panel)
     }
 
     func dismiss() {
         isDismissing = true
+        isSubmitting = false
         request = nil
         panel.orderOut(nil)
+    }
+
+    var isVisible: Bool {
+        panel.isVisible
     }
 
     func isPresentingConflict(id: UUID) -> Bool {
@@ -112,7 +120,7 @@ private struct MoveConflictWindowView: View {
                         .font(.system(size: 29, weight: .medium))
                         .foregroundStyle(theme.accent.color)
                         .frame(width: 42, height: 42)
-                        .background(theme.accent.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .background(theme.accent.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     VStack(alignment: .leading, spacing: 4) {
                         Text("发现同名项目")
                             .font(.system(size: 18, weight: .semibold))
@@ -144,9 +152,9 @@ private struct MoveConflictWindowView: View {
                     }
                 }
                 .padding(12)
-                .background(theme.card.fill.color.opacity(0.82), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(theme.card.fill.color.opacity(0.82), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .stroke(theme.card.border.color, lineWidth: 1)
                 }
 
@@ -170,7 +178,9 @@ private struct MoveConflictWindowView: View {
                     }
                 }
             }
-            .padding(24)
+            .padding(.horizontal, 24)
+            .padding(.top, 36)
+            .padding(.bottom, 24)
         }
         .clipShape(RoundedRectangle(cornerRadius: theme.panel.cornerRadius, style: .continuous))
         .overlay {
@@ -193,9 +203,9 @@ private struct MoveConflictWindowView: View {
                 .foregroundStyle(foreground)
                 .frame(maxWidth: .infinity)
                 .frame(height: 34)
-                .background(fill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .stroke(theme.card.border.color.opacity(0.75), lineWidth: 1)
                 }
         }

@@ -1,10 +1,16 @@
 import AppKit
 import ScreenshotFeature
+import TouchFeatureAPI
 
 @MainActor
 protocol ScreenshotColorPickerPresenting: AnyObject, Sendable {
+    var hasVisiblePanels: Bool { get }
     func pick(from content: ScreenshotSelectionContent) async -> ScreenshotColor?
     func cancel()
+}
+
+extension ScreenshotColorPickerPresenting {
+    var hasVisiblePanels: Bool { true }
 }
 
 @MainActor
@@ -61,6 +67,15 @@ final class ColorPickerController: ScreenshotColorPickerPresenting {
     private var lockedSample: ScreenshotColorSample?
     private var lastSampleStartedAt: ContinuousClock.Instant?
     private var didPushCursor = false
+    private var localKeyMonitor: Any?
+    private var sessionObserverTokens: [NSObjectProtocol] = []
+    private var workspaceObserverTokens: [NSObjectProtocol] = []
+    private var inactiveEscapeHotKey: GlobalHotKeyController?
+    private var didObserveActiveApplication = false
+
+    var hasVisiblePanels: Bool {
+        panels.contains { $0.isVisible }
+    }
 
     init(
         captureService: any ScreenshotCapturing,
@@ -137,6 +152,9 @@ final class ColorPickerController: ScreenshotColorPickerPresenting {
         lastSampleStartedAt = nil
         pendingSample = nil
 
+        if NSApp.isHidden {
+            NSApp.unhide(nil)
+        }
         for display in content.displays {
             guard let screen = screen(for: display.id) else { continue }
             let panel = ColorPickerPanel(
@@ -146,6 +164,7 @@ final class ColorPickerController: ScreenshotColorPickerPresenting {
                 defer: false,
                 screen: screen
             )
+            panel.setFrame(screen.frame, display: true)
             let view = ColorPickerOverlayView(display: display, controller: self)
             panel.contentView = view
             panel.identifier = .init("screenshot.color-picker.overlay")
@@ -154,6 +173,8 @@ final class ColorPickerController: ScreenshotColorPickerPresenting {
             panel.setAccessibilityLabel("屏幕取色")
             panel.level = .screenSaver
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            panel.hidesOnDeactivate = false
+            panel.isMovableByWindowBackground = false
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.hasShadow = false
@@ -164,14 +185,27 @@ final class ColorPickerController: ScreenshotColorPickerPresenting {
             panel.orderFrontRegardless()
         }
 
-        guard let first = panels.first, let view = first.contentView else {
+        let targetID = TouchScreenPlacement.activeDisplayID
+        let targetPanel = targetID.flatMap { views[$0]?.window } ?? panels.first
+        guard let targetPanel, let view = targetPanel.contentView else {
             finish(with: nil)
             return
         }
-        first.makeFirstResponder(view)
-        first.makeKey()
+        if CapturePresentationPolicy.needsActivation(
+            isApplicationActive: NSApp.isActive,
+            isApplicationHidden: NSApp.isHidden
+        ) {
+            activateApplicationForFeaturePanel()
+            for panel in panels {
+                panel.orderFrontRegardless()
+            }
+        }
+        didObserveActiveApplication = NSApp.isActive && !NSApp.isHidden
+        targetPanel.makeFirstResponder(view)
+        targetPanel.makeKey()
         NSCursor.crosshair.push()
         didPushCursor = true
+        installSessionMonitors()
     }
 
     private func requestSample(
@@ -254,17 +288,124 @@ final class ColorPickerController: ScreenshotColorPickerPresenting {
     }
 
     private func closePanels() {
+        removeSessionMonitors()
         for panel in panels { panel.orderOut(nil) }
         panels.removeAll()
         views.removeAll()
     }
 
+    private static var isRunningUnderTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
+    private func installSessionMonitors() {
+        removeSessionMonitors()
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            if event.keyCode == 53 {
+                self.cancel()
+                return nil
+            }
+            return event
+        }
+        if !NSApp.isActive, !Self.isRunningUnderTests {
+            let escapeHotKey = GlobalHotKeyController(identifier: 9_902)
+            try? escapeHotKey.start(shortcut: .init(modifiers: [], key: "escape")) { [weak self] _ in
+                self?.cancel()
+            }
+            inactiveEscapeHotKey = escapeHotKey
+        }
+        let center = NotificationCenter.default
+        sessionObserverTokens.append(center.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: NSApp,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.didObserveActiveApplication = true
+                self.inactiveEscapeHotKey?.stop()
+                self.inactiveEscapeHotKey = nil
+                for panel in self.panels {
+                    panel.orderFrontRegardless()
+                }
+            }
+        })
+        sessionObserverTokens.append(center.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: NSApp,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.cancel() }
+        })
+        guard !Self.isRunningUnderTests else { return }
+        sessionObserverTokens.append(center.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: NSApp,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.didObserveActiveApplication else { return }
+                self.cancel()
+            }
+        })
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        workspaceObserverTokens.append(workspaceCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let activatedPID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey]
+                as? NSRunningApplication)?.processIdentifier
+            MainActor.assumeIsolated {
+                if let activatedPID, activatedPID != myPID {
+                    self?.cancel()
+                }
+            }
+        })
+        for name in [
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification
+        ] {
+            workspaceObserverTokens.append(workspaceCenter.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.cancel() }
+            })
+        }
+    }
+
+    private func removeSessionMonitors() {
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+        inactiveEscapeHotKey?.stop()
+        inactiveEscapeHotKey = nil
+        for token in sessionObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        sessionObserverTokens.removeAll()
+        for token in workspaceObserverTokens {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        workspaceObserverTokens.removeAll()
+    }
+
     private func screen(for displayID: UInt32) -> NSScreen? {
-        NSScreen.screens.first { screen in
+        if let matched = NSScreen.screens.first(where: { screen in
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
                 as? NSNumber else { return false }
             return number.uint32Value == displayID
+        }) {
+            return matched
         }
+        return TouchScreenPlacement.screen(displayID: displayID)
     }
 }
 
@@ -309,14 +450,27 @@ private final class ColorPickerOverlayView: NSView {
         self.tracking = tracking
     }
 
-    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseEntered(with event: NSEvent) {
+        if window?.isKeyWindow == false {
+            window?.makeKey()
+        }
+        mouseMoved(with: event)
+    }
 
     override func mouseMoved(with event: NSEvent) {
         controller?.mouseMoved(on: display.id, to: desktopPoint(for: event))
     }
 
     override func mouseDown(with event: NSEvent) {
+        if window?.isKeyWindow == false {
+            window?.makeKey()
+        }
+        window?.makeFirstResponder(self)
         controller?.mouseDown(on: display.id, at: desktopPoint(for: event))
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        controller?.cancel()
     }
 
     override func keyDown(with event: NSEvent) {

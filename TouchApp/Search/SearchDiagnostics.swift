@@ -2,7 +2,9 @@ import Foundation
 
 @MainActor
 final class SearchDiagnostics: ObservableObject {
-    static let defaultExclusionRules = ["废纸篓", "Library/Caches", "系统目录"]
+    static let defaultExclusionRules = [
+        "废纸篓", "Library/Caches", "系统目录", "node_modules", ".git", ".build", "DerivedData"
+    ]
 
     enum Status: Equatable {
         case waiting

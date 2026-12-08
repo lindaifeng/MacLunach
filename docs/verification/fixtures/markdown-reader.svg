@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360">
+  <rect width="960" height="360" rx="24" fill="#eef2f7"/>
+  <circle cx="800" cy="40" r="220" fill="#dde5ef"/>
+  <rect x="70" y="68" width="330" height="224" rx="14" fill="#fff"/>
+  <rect x="102" y="104" width="156" height="12" rx="6" fill="#536f9a"/>
+  <rect x="102" y="142" width="260" height="7" rx="3" fill="#c6d0dd"/>
+  <rect x="102" y="165" width="225" height="7" rx="3" fill="#c6d0dd"/>
+  <rect x="102" y="188" width="248" height="7" rx="3" fill="#c6d0dd"/>
+  <rect x="102" y="227" width="112" height="28" rx="8" fill="#e6edf6"/>
+  <text x="470" y="160" font-family="-apple-system, sans-serif" font-size="38" font-weight="600" fill="#26354a">一念 · Markdown</text>
+  <text x="470" y="207" font-family="-apple-system, sans-serif" font-size="21" fill="#697b92">阅读、思考，然后记录。</text>
+</svg>

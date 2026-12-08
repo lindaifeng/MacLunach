@@ -358,3 +358,111 @@ private final class CancellationFlag: @unchecked Sendable {
         lock.withLock { value = true }
     }
 }
+
+@Test func moveIntoSameDirectoryIsSafeNoOpWithoutFalseConflictOrRenaming() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let file = root.appendingPathComponent("说明.md")
+    try Data("原文件".utf8).write(to: file)
+
+    let promptMove = try #require(
+        FileActionServiceMoveExecutor()
+            .perform(.move(sources: [file], destination: root, conflictPolicy: .prompt))
+            .get().move
+    )
+    #expect(promptMove.conflicts.isEmpty)
+    #expect(FileManager.default.fileExists(atPath: file.path))
+
+    let keepBothMove = try #require(
+        FileActionServiceMoveExecutor()
+            .perform(.move(sources: [file], destination: root, conflictPolicy: .keepBoth))
+            .get().move
+    )
+    #expect(keepBothMove.conflicts.isEmpty)
+    #expect(FileManager.default.fileExists(atPath: file.path))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == ["说明.md"])
+}
+
+@Test func moveRejectsMovingFolderIntoChildThroughSymbolicLink() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let parent = root.appendingPathComponent("父目录", isDirectory: true)
+    let child = parent.appendingPathComponent("子目录", isDirectory: true)
+    let shortcut = root.appendingPathComponent("快捷入口")
+    try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: shortcut, withDestinationURL: child)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = FileActionServiceMoveExecutor().perform(
+        .move(sources: [parent], destination: shortcut, conflictPolicy: .prompt)
+    )
+    if case .success = result {
+        Issue.record("通过符号链接将父文件夹移入自身子目录必须被拒绝")
+    }
+}
+
+@Test func batchDuplicateSourceFileNamesReportConflictBeforeMovingAnyItem() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let dir1 = root.appendingPathComponent("A", isDirectory: true)
+    let dir2 = root.appendingPathComponent("B", isDirectory: true)
+    let destination = root.appendingPathComponent("目标", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir1, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: dir2, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+    let first = dir1.appendingPathComponent("readme.md")
+    let second = dir2.appendingPathComponent("readme.md")
+    try Data("1".utf8).write(to: first)
+    try Data("2".utf8).write(to: second)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let promptMove = try #require(
+        FileActionServiceMoveExecutor()
+            .perform(.move(sources: [first, second], destination: destination, conflictPolicy: .prompt))
+            .get().move
+    )
+    #expect(promptMove.movedItems.isEmpty)
+    #expect(!promptMove.conflicts.isEmpty)
+    #expect(FileManager.default.fileExists(atPath: first.path))
+    #expect(FileManager.default.fileExists(atPath: second.path))
+
+    let resolvedMove = try #require(
+        FileActionServiceMoveExecutor()
+            .perform(.move(sources: [first, second], destination: destination, conflictPolicy: .keepBoth))
+            .get().move
+    )
+    #expect(resolvedMove.movedItems.count == 2)
+    #expect(FileManager.default.fileExists(atPath: destination.appendingPathComponent("readme.md").path))
+    #expect(FileManager.default.fileExists(atPath: destination.appendingPathComponent("readme 2.md").path))
+}
+
+@Test func crossVolumeMoveSupportsReadOnlyFilesInsideDirectories() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let sourceRepo = root.appendingPathComponent("repo", isDirectory: true)
+    let packFile = sourceRepo.appendingPathComponent("objects/pack.idx")
+    let destination = root.appendingPathComponent("dest", isDirectory: true)
+    try FileManager.default.createDirectory(at: packFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+    try Data("readonly-pack".utf8).write(to: packFile)
+    try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o444)], ofItemAtPath: packFile.path)
+    defer {
+        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o644)], ofItemAtPath: packFile.path)
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: 0o644)],
+            ofItemAtPath: destination.appendingPathComponent("repo/objects/pack.idx").path
+        )
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    let move = try #require(
+        FileActionServiceMoveExecutor(volumeMatcher: { _, _ in false })
+            .perform(.move(sources: [sourceRepo], destination: destination, conflictPolicy: .prompt))
+            .get().move
+    )
+    #expect(move.failedItems.isEmpty)
+    #expect(move.movedItems.count == 1)
+    #expect(FileManager.default.fileExists(atPath: destination.appendingPathComponent("repo/objects/pack.idx").path))
+}

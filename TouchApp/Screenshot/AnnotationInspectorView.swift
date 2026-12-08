@@ -715,6 +715,9 @@ private final class AnnotationSystemColorPanel: NSObject, ObservableObject {
 
     func present(color: Color, onColorChange: @escaping (NSColor) -> Void) {
         let panel = NSColorPanel.shared
+        // 先切断旧图层属性的 target/action，防止对 panel.color 赋值时把上一个图层的颜色串改掉。
+        panel.setTarget(nil)
+        panel.setAction(nil)
         colorHandler = onColorChange
         panel.showsAlpha = true
         panel.color = NSColor(color)

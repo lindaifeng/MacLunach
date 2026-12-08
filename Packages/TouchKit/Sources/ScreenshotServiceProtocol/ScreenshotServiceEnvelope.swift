@@ -35,8 +35,12 @@ public struct ScreenshotServiceResponse: Codable, Equatable, Sendable {
 public enum ScreenshotServiceResponsePayload: Codable, Equatable, Sendable {
     case pong(ScreenshotPong)
     case health(ScreenshotServiceHealth)
+    case recentArtifacts(Data)
     case availableContent(Data)
     case capture(Data)
+    case continuousSession(Data)
+    case continuousFrame(Data)
+    case continuousEnded
     case colorSample(Data)
     case recognition(Data)
     case artifactExport(Data)

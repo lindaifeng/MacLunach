@@ -148,3 +148,17 @@ private actor StubApplicationLauncher: ApplicationLaunching {
 
     #expect(applications.map(\.bundleIdentifier) == ["me.touch.known"])
 }
+
+@Test func applicationUsageSurvivesCatalogRecreation() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("usage.json")
+    let app = ApplicationRecord(bundleIdentifier: "test.persist", name: "Editor", path: "/Applications/Editor.app", isUserInstalled: true)
+    let discoverer = StubApplicationDiscoverer(applications: [app])
+    let first = ApplicationCatalog(discoverer: discoverer, usageURL: url)
+    _ = await first.refresh()
+    await first.recordLaunch(bundleIdentifier: app.bundleIdentifier, at: .now)
+    let second = ApplicationCatalog(discoverer: discoverer, usageURL: url)
+    _ = await second.refresh()
+    #expect((await second.search(query: "editor").first?.baseScore ?? 0) > 0)
+}

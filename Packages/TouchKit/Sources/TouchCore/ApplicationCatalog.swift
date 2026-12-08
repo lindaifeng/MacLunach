@@ -49,13 +49,23 @@ public actor ApplicationCatalog {
     private let launcher: (any ApplicationLaunching)?
     private var applications: [ApplicationRecord] = []
     private var usage: [String: ApplicationUsage] = [:]
+    private let usageURL: URL?
+    private var didLoadUsage = false
 
-    public init(discoverer: any ApplicationDiscovering, launcher: (any ApplicationLaunching)? = nil) {
+    public init(discoverer: any ApplicationDiscovering, launcher: (any ApplicationLaunching)? = nil, usageURL: URL? = nil) {
         self.discoverer = discoverer
         self.launcher = launcher
+        self.usageURL = usageURL
     }
 
     public func refresh() async -> [ApplicationRecord] {
+        if !didLoadUsage {
+            didLoadUsage = true
+            if let usageURL, let data = try? Data(contentsOf: usageURL),
+               let saved = try? JSONDecoder().decode([String: ApplicationUsage].self, from: data) {
+                usage = saved
+            }
+        }
         let discovered = await discoverer.discoverApplications()
         var deduplicated: [String: ApplicationRecord] = [:]
         for application in discovered {
@@ -88,9 +98,18 @@ public actor ApplicationCatalog {
 
     public func recordLaunch(bundleIdentifier: String, at date: Date) {
         var value = usage[bundleIdentifier] ?? ApplicationUsage(count: 0, lastLaunched: .distantPast)
-        value.count += 1
+        value.count = min(10_000, value.count + 1)
         value.lastLaunched = date
         usage[bundleIdentifier] = value
+        if usage.count > 1000 {
+            usage = Dictionary(uniqueKeysWithValues: usage.sorted { $0.value.lastLaunched > $1.value.lastLaunched }.prefix(1000).map { ($0.key, $0.value) })
+        }
+        if let usageURL {
+            do {
+                try FileManager.default.createDirectory(at: usageURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(usage).write(to: usageURL, options: .atomic)
+            } catch { NSLog("应用使用习惯保存失败：%@", error.localizedDescription) }
+        }
     }
 
     public func search(query: String) -> [SearchResult] {
@@ -111,13 +130,14 @@ public actor ApplicationCatalog {
     }
 }
 
-private struct ApplicationUsage: Sendable {
+private struct ApplicationUsage: Codable, Sendable {
     var count: Int
     var lastLaunched: Date
 
     var score: Double {
         let recency = max(0, 1 - Date().timeIntervalSince(lastLaunched) / 86_400)
-        return Double(count) * 10 + recency
+        let decay = exp(-max(0, Date().timeIntervalSince(lastLaunched)) / (30 * 86_400))
+        return min(19, log1p(Double(max(0, count))) * 3 * decay) + recency
     }
 }
 

@@ -10,6 +10,8 @@ struct AnnotationCanvasView: View {
     @State private var dragStart: ScreenshotAnnotationPoint?
     @State private var draftPoints: [ScreenshotAnnotationPoint] = []
     @State private var movingLayerID: UUID?
+    @State private var moveLastPoint: ScreenshotAnnotationPoint?
+    @State private var moveCoalescingKey: String?
     @State private var resizingHandle: AnnotationResizeHandle?
     @State private var resizeOriginalPoints: [ScreenshotAnnotationPoint] = []
     @State private var resizeOriginalBounds: CGRect?
@@ -51,6 +53,14 @@ struct AnnotationCanvasView: View {
             }
             .contentShape(Rectangle())
             .gesture(dragGesture(imageRect: imageRect))
+            .onContinuousHover { phase in
+                switch phase {
+                case let .active(location):
+                    updatePointerCursor(at: location, imageRect: imageRect)
+                case .ended:
+                    NSCursor.arrow.set()
+                }
+            }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("标注画布")
             .accessibilityHint("拖动以使用当前工具创建或调整标注；选择工具下可点选和移动图层")
@@ -115,9 +125,17 @@ struct AnnotationCanvasView: View {
                             resizeCoalescingKey = "canvas-resize-\(UUID().uuidString)"
                             movingLayerID = selectedLayer.id
                         } else {
-                            let id = hitTest(point)
+                            let id = movableRectangleLayerID(
+                                at: value.location,
+                                imageRect: imageRect
+                            ) ?? hitTest(point)
                             _ = state.selectLayer(id: id)
                             movingLayerID = id
+                            moveLastPoint = point
+                            moveCoalescingKey = "canvas-drag-\(UUID().uuidString)"
+                            if id != nil {
+                                NSCursor.closedHand.set()
+                            }
                         }
                     } else {
                         draftPoints = [point]
@@ -136,31 +154,36 @@ struct AnnotationCanvasView: View {
                             from: resizeOriginalPoints,
                             coalescingKey: resizeCoalescingKey
                         )
+                    } else if movingLayerID != nil, let previous = moveLastPoint {
+                        _ = try? state.nudgeSelectedLayer(
+                            deltaX: point.x - previous.x,
+                            deltaY: point.y - previous.y,
+                            coalescingKey: moveCoalescingKey
+                        )
+                        moveLastPoint = point
                     }
                     return
                 }
-                if [.freehand, .highlighter, .mosaic, .blur].contains(state.selectedTool) {
+                if [.freehand, .highlighter, .mosaic].contains(state.selectedTool) {
                     if draftPoints.last != point { draftPoints.append(point) }
+                } else if [.text, .numberedMarker, .sticker, .magnifier].contains(state.selectedTool) {
+                    draftPoints = [point]
                 } else if let dragStart {
                     draftPoints = [dragStart, point]
                 }
             }
             .onEnded { value in
-                defer { resetGesture() }
+                defer {
+                    resetGesture()
+                    updatePointerCursor(at: value.location, imageRect: imageRect)
+                }
                 guard let start = dragStart,
-                      let end = sourcePoint(from: value.location, imageRect: imageRect) else { return }
+                      sourcePoint(from: value.location, imageRect: imageRect) != nil else { return }
                 if state.selectedTool == .select {
-                    if resizingHandle != nil { return }
-                    guard movingLayerID != nil else { return }
-                    _ = try? state.nudgeSelectedLayer(
-                        deltaX: end.x - start.x,
-                        deltaY: end.y - start.y,
-                        coalescingKey: "canvas-drag-\(UUID().uuidString)"
-                    )
                     return
                 }
                 guard let kind = state.selectedTool.annotationKind else { return }
-                let points = draftPoints.count > 1 ? draftPoints : defaultPoints(at: start, kind: kind)
+                let points = draftPoints.count > 1 ? draftPoints : defaultPoints(at: draftPoints.last ?? start, kind: kind)
                 if kind == .crop {
                     if !state.stageCrop(points: points) {
                         NSSound.beep()
@@ -168,7 +191,7 @@ struct AnnotationCanvasView: View {
                     return
                 }
                 _ = try? state.createLayer(kind: kind, points: points)
-                if kind != .freehand && kind != .highlighter && kind != .mosaic && kind != .blur {
+                if kind != .freehand && kind != .highlighter && kind != .mosaic {
                     state.selectedTool = .select
                 }
             }
@@ -178,10 +201,13 @@ struct AnnotationCanvasView: View {
         dragStart = nil
         draftPoints = []
         movingLayerID = nil
+        moveLastPoint = nil
+        moveCoalescingKey = nil
         resizingHandle = nil
         resizeOriginalPoints = []
         resizeOriginalBounds = nil
         resizeCoalescingKey = nil
+        NSCursor.arrow.set()
     }
 
     private func sourcePoint(from location: CGPoint, imageRect: CGRect) -> ScreenshotAnnotationPoint? {
@@ -214,9 +240,51 @@ struct AnnotationCanvasView: View {
 
     private func hitTest(_ point: ScreenshotAnnotationPoint) -> UUID? {
         state.document.layers.reversed().first { layer in
+            if layer.annotation.points.count == 1, let first = layer.annotation.points.first {
+                let padding: CGFloat
+                switch layer.annotation.kind {
+                case .magnifier:
+                    padding = CGFloat(layer.annotation.magnifier?.diameter ?? 140) / 2
+                case .sticker:
+                    padding = CGFloat(layer.annotation.sticker?.size ?? 48) / 2
+                case .numberedMarker:
+                    padding = 18
+                case .text:
+                    let textRect = CGRect(x: first.x, y: first.y, width: 140, height: 32)
+                    return textRect.insetBy(dx: -8, dy: -8).contains(CGPoint(x: point.x, y: point.y))
+                default:
+                    padding = 12
+                }
+                return hypot(point.x - first.x, point.y - first.y) <= padding
+            }
             guard let bounds = sourceBounds(for: layer.annotation.points) else { return false }
             return bounds.insetBy(dx: -10, dy: -10).contains(CGPoint(x: point.x, y: point.y))
         }?.id
+    }
+
+    private func movableRectangleLayerID(
+        at location: CGPoint,
+        imageRect: CGRect
+    ) -> UUID? {
+        state.document.layers.reversed().first { layer in
+            guard layer.annotation.kind == .rectangle else { return false }
+            let points = layer.annotation.points.map { viewPoint($0, imageRect: imageRect) }
+            guard let rect = bounds(for: points) else { return false }
+            return AnnotationCanvasHitTesting.isPoint(
+                location,
+                onBorderOf: rect,
+                tolerance: 7
+            )
+        }?.id
+    }
+
+    private func updatePointerCursor(at location: CGPoint, imageRect: CGRect) {
+        guard state.selectedTool == .select,
+              movableRectangleLayerID(at: location, imageRect: imageRect) != nil else {
+            NSCursor.arrow.set()
+            return
+        }
+        (movingLayerID == nil ? NSCursor.openHand : NSCursor.closedHand).set()
     }
 
     private func draw(
@@ -232,29 +300,96 @@ struct AnnotationCanvasView: View {
         let lineWidth = max(1, annotation.style.lineWidth * scale)
 
         switch annotation.kind {
-        case .rectangle, .crop, .mosaic, .blur, .note, .beautify:
+        case .rectangle, .crop, .blur, .note, .beautify:
             if let rect = bounds(for: points) {
-                let path = Path(rect)
+                let path = annotation.kind == .note
+                    ? Path(roundedRect: rect, cornerRadius: max(8, layer.cornerRadius * scale))
+                    : Path(rect)
                 if annotation.kind == .note {
-                    context.fill(path, with: .color(Color.yellow.opacity(0.32)))
-                } else if annotation.kind == .mosaic || annotation.kind == .blur {
-                    context.fill(path, with: .color(Color.gray.opacity(0.24)))
+                    context.fill(path, with: .color(Color.yellow.opacity(0.92 * layer.opacity)))
+                } else if annotation.kind == .blur {
+                    context.fill(path, with: .color(Color.gray.opacity(0.38)))
                 }
                 context.stroke(
                     path,
                     with: .color(color),
                     style: StrokeStyle(lineWidth: lineWidth, dash: annotation.kind == .crop ? [6, 4] : [])
                 )
+                if annotation.kind == .note, let value = annotation.text?.value, !value.isEmpty {
+                    let fontSize = max(8, (layer.font?.size ?? annotation.text?.fontSize ?? 16) * scale)
+                    context.draw(
+                        Text(value)
+                            .font(.system(size: fontSize))
+                            .foregroundStyle(Color(white: 0.12).opacity(layer.opacity)),
+                        in: rect.insetBy(dx: 8 * scale, dy: 7 * scale)
+                    )
+                }
             }
-        case .ellipse, .magnifier, .numberedMarker:
+        case .mosaic:
+            var path = Path()
+            path.move(to: points[0])
+            for point in points.dropFirst() { path.addLine(to: point) }
+            if points.count == 1 {
+                path.addLine(to: points[0])
+            }
+            context.stroke(
+                path,
+                with: .color(Color.gray.opacity(0.62)),
+                style: StrokeStyle(lineWidth: max(8, lineWidth), lineCap: .round, lineJoin: .round)
+            )
+            context.stroke(
+                path,
+                with: .color(color.opacity(0.45)),
+                style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round, dash: [4, 4])
+            )
+        case .ellipse:
             if let rect = bounds(for: points) {
                 let ellipse = Path(ellipseIn: rect.width < 8 || rect.height < 8
                     ? CGRect(x: rect.midX - 18, y: rect.midY - 18, width: 36, height: 36)
                     : rect)
                 context.stroke(ellipse, with: .color(color), lineWidth: lineWidth)
-                if annotation.kind == .numberedMarker, let text = annotation.text?.value {
-                    context.draw(Text(text).font(.headline).foregroundStyle(color), at: CGPoint(x: rect.midX, y: rect.midY))
-                }
+            }
+        case .magnifier:
+            let center: CGPoint
+            if points.count >= 2, let rect = bounds(for: points) {
+                center = CGPoint(x: rect.midX, y: rect.midY)
+            } else {
+                center = points[0]
+            }
+            let diameter = max(24, CGFloat(annotation.magnifier?.diameter ?? 140) * scale)
+            let lensRect = CGRect(
+                x: center.x - diameter / 2,
+                y: center.y - diameter / 2,
+                width: diameter,
+                height: diameter
+            )
+            context.fill(Path(ellipseIn: lensRect), with: .color(Color.white.opacity(0.14)))
+            context.stroke(
+                Path(ellipseIn: lensRect),
+                with: .color(color),
+                lineWidth: max(1.5, CGFloat(annotation.magnifier?.borderWidth ?? 3) * scale)
+            )
+        case .numberedMarker:
+            let center: CGPoint
+            if points.count >= 2, let rect = bounds(for: points) {
+                center = CGPoint(x: rect.midX, y: rect.midY)
+            } else {
+                center = points[0]
+            }
+            let fontSize = max(10, (layer.font?.size ?? annotation.text?.fontSize ?? 18) * scale)
+            let radius = max(10 * scale, fontSize * 0.78)
+            let circleRect = CGRect(
+                x: center.x - radius,
+                y: center.y - radius,
+                width: radius * 2,
+                height: radius * 2
+            )
+            context.fill(Path(ellipseIn: circleRect), with: .color(color))
+            if let text = annotation.text?.value, !text.isEmpty {
+                context.draw(
+                    Text(text).font(.system(size: fontSize, weight: .bold)).foregroundStyle(.white),
+                    at: center
+                )
             }
         case .line, .arrow, .freehand, .highlighter:
             var path = Path()
@@ -320,12 +455,27 @@ struct AnnotationCanvasView: View {
     private func drawDraft(in context: inout GraphicsContext, imageRect: CGRect) {
         guard !draftPoints.isEmpty else { return }
         let points = draftPoints.map { viewPoint($0, imageRect: imageRect) }
+        let scale = imageRect.width / max(1, state.document.canvasSize.width)
+        if state.selectedTool == .mosaic {
+            var path = Path()
+            path.move(to: points[0])
+            for point in points.dropFirst() { path.addLine(to: point) }
+            context.stroke(
+                path,
+                with: .color(Color.gray.opacity(0.55)),
+                style: .init(lineWidth: max(8, 24 * scale), lineCap: .round, lineJoin: .round)
+            )
+            return
+        }
         var path = Path()
         path.move(to: points[0])
         if points.count == 2,
-           ![.line, .arrow, .freehand, .highlighter, .mosaic, .blur].contains(state.selectedTool),
+           ![.line, .arrow, .freehand, .highlighter, .mosaic].contains(state.selectedTool),
            let rect = bounds(for: points) {
             path = state.selectedTool == .ellipse ? Path(ellipseIn: rect) : Path(rect)
+            if state.selectedTool == .blur {
+                context.fill(path, with: .color(Color.gray.opacity(0.32)))
+            }
         } else {
             for point in points.dropFirst() { path.addLine(to: point) }
         }
@@ -433,7 +583,10 @@ struct AnnotationCanvasView: View {
         at point: ScreenshotAnnotationPoint,
         kind: ScreenshotAnnotationKind
     ) -> [ScreenshotAnnotationPoint] {
-        let width = kind == .magnifier ? 120.0 : 80.0
+        if [.text, .numberedMarker, .sticker, .magnifier].contains(kind) {
+            return [point]
+        }
+        let width = 80.0
         return [
             point,
             .init(
@@ -530,6 +683,25 @@ struct AnnotationCanvasView: View {
         if handle.movesTop { minY = point.y }
         if handle.movesBottom { maxY = point.y }
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY).standardized
+    }
+}
+
+enum AnnotationCanvasHitTesting {
+    static func isPoint(
+        _ point: CGPoint,
+        onBorderOf rect: CGRect,
+        tolerance: CGFloat
+    ) -> Bool {
+        let standardized = rect.standardized
+        let distance = max(1, tolerance)
+        let outer = standardized.insetBy(dx: -distance, dy: -distance)
+        guard outer.contains(point) else { return false }
+
+        let inner = standardized.insetBy(dx: distance, dy: distance)
+        if inner.isNull || inner.width <= 0 || inner.height <= 0 {
+            return true
+        }
+        return !inner.contains(point)
     }
 }
 

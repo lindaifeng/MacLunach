@@ -4,10 +4,44 @@ import XCTest
 @testable import 触达
 
 final class FloatingThumbnailStateTests: XCTestCase {
-    func testDefaultPolicyCopiesAndShowsThumbnail() {
+    func testDisablingAutomaticCopyKeepsThumbnailAndSavePolicy() {
+        var configuration = ScreenshotFeatureConfiguration()
+        configuration.copiesToClipboard = false
+        configuration.showsFloatingThumbnail = true
+        let thumbnailPolicy = ScreenshotPostCapturePolicy(configuration: configuration)
+        XCTAssertFalse(thumbnailPolicy.copiesToClipboard)
+        XCTAssertTrue(thumbnailPolicy.showsThumbnail)
+        configuration.afterCaptureAction = .copyAndSave
+        let savePolicy = ScreenshotPostCapturePolicy(configuration: configuration)
+        XCTAssertFalse(savePolicy.copiesToClipboard)
+        XCTAssertTrue(savePolicy.savesToConfiguredLocation)
+    }
+
+    @MainActor
+    func testFailedThumbnailActionStaysVisibleAndPausesDismissal() throws {
+        let artifact = ScreenshotArtifact(id: UUID(), createdAt: .now, captureMode: .region,
+            relativePath: "Captures/test.png", thumbnailRelativePath: nil, pointSize: .init(width: 200, height: 100),
+            pixelSize: .init(width: 400, height: 200), uniformTypeIdentifier: "public.png", sha256: "fixture", displays: [])
+        let view = FloatingThumbnailView(artifact: artifact, image: NSImage(size: .init(width: 200, height: 100)),
+            sourceURL: URL(fileURLWithPath: "/tmp/test.png"), actions: .init(copy: { _ in throw ScreenshotFeatureError.storageFailed(message: "测试复制失败") }))
+        var suspensions: [Bool] = []
+        view.onSuspensionChanged = { suspensions.append($0) }
+        let copy = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: 0, context: nil, characters: "c", charactersIgnoringModifiers: "c", isARepeat: false, keyCode: 8))
+        view.keyDown(with: copy)
+        XCTAssertTrue(view.hasFeedback)
+        XCTAssertTrue(view.isSuspended)
+        XCTAssertEqual(suspensions.last, true)
+        let mouse = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 0, pressure: 0))
+        view.mouseExited(with: mouse)
+        XCTAssertTrue(view.isSuspended)
+    }
+
+    func testDefaultPolicyCopiesWithoutShowingThumbnail() {
         let policy = ScreenshotPostCapturePolicy(configuration: .init())
         XCTAssertTrue(policy.copiesToClipboard)
-        XCTAssertTrue(policy.showsThumbnail)
+        XCTAssertFalse(policy.showsThumbnail)
         XCTAssertFalse(policy.beginsAnnotation)
         XCTAssertFalse(policy.savesToConfiguredLocation)
     }

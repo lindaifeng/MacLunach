@@ -170,6 +170,59 @@ final class AnnotationEditorStateTests: XCTestCase {
         XCTAssertFalse(state.isDirty)
     }
 
+    func testRectangleBorderHitTestingUsesEdgeBandInsteadOfInterior() {
+        let rect = CGRect(x: 100, y: 80, width: 240, height: 120)
+
+        XCTAssertTrue(AnnotationCanvasHitTesting.isPoint(
+            CGPoint(x: 102, y: 130),
+            onBorderOf: rect,
+            tolerance: 7
+        ))
+        XCTAssertTrue(AnnotationCanvasHitTesting.isPoint(
+            CGPoint(x: 220, y: 204),
+            onBorderOf: rect,
+            tolerance: 7
+        ))
+        XCTAssertFalse(AnnotationCanvasHitTesting.isPoint(
+            CGPoint(x: 220, y: 140),
+            onBorderOf: rect,
+            tolerance: 7
+        ))
+        XCTAssertFalse(AnnotationCanvasHitTesting.isPoint(
+            CGPoint(x: 40, y: 40),
+            onBorderOf: rect,
+            tolerance: 7
+        ))
+    }
+
+    func testContinuousCanvasDragCoalescesIntoSingleUndoStep() throws {
+        let layer = makeLayer(points: [
+            .init(x: 40, y: 50),
+            .init(x: 140, y: 110)
+        ])
+        let state = makeState(document: makeDocument(layers: [layer]))
+        XCTAssertTrue(state.selectLayer(id: layer.id))
+
+        XCTAssertTrue(try state.nudgeSelectedLayer(
+            deltaX: 12,
+            deltaY: 8,
+            coalescingKey: "canvas-drag"
+        ))
+        XCTAssertTrue(try state.nudgeSelectedLayer(
+            deltaX: 6,
+            deltaY: 4,
+            coalescingKey: "canvas-drag"
+        ))
+        XCTAssertEqual(state.selectedLayer?.annotation.points, [
+            .init(x: 58, y: 62),
+            .init(x: 158, y: 122)
+        ])
+
+        XCTAssertTrue(state.undo())
+        XCTAssertEqual(state.selectedLayer, layer)
+        XCTAssertFalse(state.canUndo)
+    }
+
     func testFailedSavePreservesDocumentAndCanRetry() async throws {
         let saver = SaveProbe(shouldFail: true)
         let state = makeState { document in

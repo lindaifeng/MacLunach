@@ -6,13 +6,16 @@ import SwiftUI
 public struct FeatureSettingsContext {
     private let openPermissionsHandler: () -> Void
     private let startFocusSessionHandler: (FocusSessionRequest) -> Void
+    public let appearance: FeatureSettingsAppearance
 
     public init(
         openPermissions: @escaping () -> Void,
-        startFocusSession: @escaping (FocusSessionRequest) -> Void = { _ in }
+        startFocusSession: @escaping (FocusSessionRequest) -> Void = { _ in },
+        appearance: FeatureSettingsAppearance = .init()
     ) {
         openPermissionsHandler = openPermissions
         startFocusSessionHandler = startFocusSession
+        self.appearance = appearance
     }
 
     public func openPermissions() {
@@ -23,6 +26,22 @@ public struct FeatureSettingsContext {
         startFocusSessionHandler(request)
     }
 
+}
+
+/// 设置宿主提供语义颜色，插件不引用主应用的主题实现。
+public struct FeatureSettingsAppearance {
+    public let text: Color
+    public let secondaryText: Color
+    public let accent: Color
+    public let surface: Color
+
+    public init(text: Color = .primary, secondaryText: Color = .secondary,
+                accent: Color = .accentColor, surface: Color = .clear) {
+        self.text = text
+        self.secondaryText = secondaryText
+        self.accent = accent
+        self.surface = surface
+    }
 }
 
 /// 跨功能区传递的专注请求。任务模块仅发送意图，不读取或修改番茄模块的私有状态。

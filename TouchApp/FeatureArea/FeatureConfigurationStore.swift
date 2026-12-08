@@ -25,6 +25,8 @@ struct FeatureConfigurationStore {
     static let screenshotID = "me.touch.screenshot"
     private static let screenshotAllDisplaysShortcutMigratedKey =
         "me.touch.features.screenshot.all-displays-option-shortcut-migrated-v1"
+    private static let screenshotDisableFloatingThumbnailMigratedKey =
+        "me.touch.features.screenshot.disable-floating-thumbnail-migrated-v1"
 
     private let defaults: UserDefaults
     private let now: () -> Date
@@ -117,17 +119,22 @@ struct FeatureConfigurationStore {
     private func migrateScreenshotDefaults(
         _ configuration: ScreenshotFeatureConfiguration
     ) -> ScreenshotFeatureConfiguration {
-        guard !defaults.bool(forKey: Self.screenshotAllDisplaysShortcutMigratedKey) else {
-            return configuration
+        var migrated = configuration
+
+        if !defaults.bool(forKey: Self.screenshotAllDisplaysShortcutMigratedKey) {
+            let legacyShortcut = KeyboardShortcut(modifiers: [.command, .shift], key: "2")
+            let optionShortcut = KeyboardShortcut(modifiers: [.option, .shift], key: "2")
+            if migrated.modeShortcuts[.allDisplays] == legacyShortcut {
+                migrated.modeShortcuts[.allDisplays] = optionShortcut
+            }
+            defaults.set(true, forKey: Self.screenshotAllDisplaysShortcutMigratedKey)
         }
 
-        var migrated = configuration
-        let legacyShortcut = KeyboardShortcut(modifiers: [.command, .shift], key: "2")
-        let optionShortcut = KeyboardShortcut(modifiers: [.option, .shift], key: "2")
-        if migrated.modeShortcuts[.allDisplays] == legacyShortcut {
-            migrated.modeShortcuts[.allDisplays] = optionShortcut
+        if !defaults.bool(forKey: Self.screenshotDisableFloatingThumbnailMigratedKey) {
+            migrated.showsFloatingThumbnail = false
+            defaults.set(true, forKey: Self.screenshotDisableFloatingThumbnailMigratedKey)
         }
-        defaults.set(true, forKey: Self.screenshotAllDisplaysShortcutMigratedKey)
+
         return migrated
     }
 

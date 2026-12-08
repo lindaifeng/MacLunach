@@ -64,6 +64,38 @@ final class ScreenshotPasteboardWriterTests: XCTestCase {
         XCTAssertNil(item.string(forType: .fileURL))
     }
 
+    func testCopyInMemoryImageDoesNotExposeOrCreateFile() throws {
+        let root = temporaryRoot()
+        let pasteboard = NSPasteboard(name: .init("touch.memory-copy.\(UUID().uuidString)"))
+        defer { pasteboard.clearContents() }
+        let writer = ScreenshotPasteboardWriter(pathsProvider: { ScreenshotFeaturePaths(rootURL: root) }, pasteboard: pasteboard)
+        let image = NSImage(data: try makePNGData())!
+        var rect = CGRect(x: 0, y: 0, width: 4, height: 3)
+        let cgImage = try XCTUnwrap(image.cgImage(forProposedRect: &rect, context: nil, hints: nil))
+        try writer.writeImage(cgImage)
+        let item = try XCTUnwrap(pasteboard.pasteboardItems?.first)
+        XCTAssertNotNil(item.data(forType: .png))
+        XCTAssertNil(item.string(forType: .fileURL))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
+    func testGIFDataSurvivesRemovalOfPrivateFile() throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("private.gif")
+        // 写入接口只传递原始 GIF 字节，无需经静态图像重编码。
+        let bytes = Data("GIF89a-review-animation".utf8)
+        try bytes.write(to: file)
+        let pasteboard = NSPasteboard(name: .init("touch.gif-private.\(UUID().uuidString)"))
+        defer { pasteboard.clearContents() }
+        let writer = ScreenshotPasteboardWriter(pasteboard: pasteboard)
+        try writer.writeGIF(at: file, includesFileURL: false)
+        try FileManager.default.removeItem(at: file)
+        XCTAssertEqual(pasteboard.data(forType: .init("public.gif")), bytes)
+        XCTAssertNil(pasteboard.string(forType: .fileURL))
+    }
+
     private func temporaryRoot() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("touch-pasteboard-tests", isDirectory: true)

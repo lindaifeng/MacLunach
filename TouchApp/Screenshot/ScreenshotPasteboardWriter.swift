@@ -43,6 +43,16 @@ final class ScreenshotPasteboardWriter: ScreenshotClipboardWriting {
         )
     }
 
+    /// 滚动截图取消保存时，仍可复制结果，但不需要先创建任何磁盘产物。
+    func writeImage(_ image: CGImage, scaleFactor: CGFloat = 1) throws {
+        let effectiveScale = max(1, scaleFactor)
+        let pointSize = NSSize(
+            width: CGFloat(image.width) / effectiveScale,
+            height: CGFloat(image.height) / effectiveScale
+        )
+        try writeImage(NSImage(cgImage: image, size: pointSize), fileURL: nil, unreadablePath: "滚动截图")
+    }
+
     /// GIF 必须以原始 public.gif 数据写入，不能经 NSImage/TIFF 转换，否则动画会丢失。
     func writeGIF(at imageURL: URL, includesFileURL: Bool = true) throws {
         let data: Data
@@ -70,8 +80,14 @@ final class ScreenshotPasteboardWriter: ScreenshotClipboardWriting {
         includesFileURL: Bool,
         unreadablePath: String
     ) throws {
-        guard let image = NSImage(contentsOf: imageURL),
-              let tiff = image.tiffRepresentation,
+        guard let image = NSImage(contentsOf: imageURL) else {
+            throw ScreenshotClipboardError.imageUnreadable(relativePath: unreadablePath)
+        }
+        try writeImage(image, fileURL: includesFileURL ? imageURL : nil, unreadablePath: unreadablePath)
+    }
+
+    private func writeImage(_ image: NSImage, fileURL: URL?, unreadablePath: String) throws {
+        guard let tiff = image.tiffRepresentation,
               let bitmap = NSBitmapImageRep(data: tiff),
               let png = bitmap.representation(using: .png, properties: [:]) else {
             throw ScreenshotClipboardError.imageUnreadable(relativePath: unreadablePath)
@@ -80,8 +96,8 @@ final class ScreenshotPasteboardWriter: ScreenshotClipboardWriting {
         let item = NSPasteboardItem()
         item.setData(png, forType: .png)
         item.setData(tiff, forType: .tiff)
-        if includesFileURL {
-            item.setString(imageURL.absoluteString, forType: .fileURL)
+        if let fileURL {
+            item.setString(fileURL.absoluteString, forType: .fileURL)
         }
 
         let previousItems = snapshotItems()

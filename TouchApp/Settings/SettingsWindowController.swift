@@ -27,9 +27,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.setContentSize(NSSize(width: 800, height: 540))
         window.minSize = NSSize(width: 740, height: 500)
-        if let screen = NSScreen.main {
-            window.setFrameOrigin(Self.centeredOrigin(windowSize: window.frame.size, in: screen.frame))
-        }
+        TouchScreenPlacement.center(window)
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isOpaque = false
@@ -55,27 +53,24 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     func show(destination: TouchSettingsDestination) {
         navigation.navigate(to: destination)
-        if let window {
+        if let window, !window.isVisible {
             let mouseLocation = NSEvent.mouseLocation
             let screen = NSScreen.screens.first { $0.frame.contains(mouseLocation) }
                 ?? window.screen
                 ?? NSScreen.main
             if let screen {
-                window.setFrameOrigin(
-                    Self.centeredOrigin(windowSize: window.frame.size, in: screen.frame)
-                )
+                window.minSize = TouchScreenPlacement.fittingSize(NSSize(width: 740, height: 500), in: screen.visibleFrame)
+                TouchScreenPlacement.center(window, on: screen)
             }
         }
         showWindow(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        if let window {
+            presentFeaturePanelWindow(window)
+        }
     }
 
     static func centeredOrigin(windowSize: NSSize, in screenFrame: NSRect) -> NSPoint {
-        NSPoint(
-            x: screenFrame.midX - windowSize.width / 2,
-            y: screenFrame.midY - windowSize.height / 2
-        )
+        TouchScreenPlacement.fittingFrame(size: windowSize, in: screenFrame).origin
     }
 
     func windowWillClose(_ notification: Notification) {

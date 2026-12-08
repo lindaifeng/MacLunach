@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>一念（Touch）架构与业务逻辑梳理 · 功能审查报告</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --panel:#ffffff; --ink:#1c2026; --ink-2:#4c5563; --ink-3:#7b8593;
+    --line:#e3e7ee; --accent:#2563eb; --accent-soft:#eef3ff;
+    --p1:#c0392b; --p1-bg:#fdf0ee; --p2:#b7791f; --p2-bg:#fdf6e7; --p3:#4a5568; --p3-bg:#f1f3f6;
+    --ok:#2f855a; --ok-bg:#eaf7f0;
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    font-size:15px;line-height:1.7;}
+  .wrap{max-width:1080px;margin:0 auto;padding:0 20px 80px}
+  header.hero{background:linear-gradient(135deg,#14181f 0%,#1f2937 55%,#243b6b 100%);color:#fff;padding:48px 0 40px}
+  header.hero .wrap{padding-bottom:0}
+  .kicker{font-size:12px;letter-spacing:.18em;text-transform:uppercase;color:#9fb4d9;margin:0 0 10px}
+  h1{font-size:31px;line-height:1.3;margin:0 0 12px;font-weight:700;letter-spacing:.01em}
+  .hero p{margin:0;color:#c9d6ea;max-width:760px;font-size:14.5px}
+  .meta{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
+  .meta span{background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.18);
+    border-radius:999px;padding:4px 12px;font-size:12.5px;color:#e6ecf7}
+  h2{font-size:21px;margin:44px 0 14px;padding-bottom:8px;border-bottom:2px solid var(--line);font-weight:700}
+  h3{font-size:16.5px;margin:26px 0 10px;font-weight:700;color:#111827}
+  h4{font-size:14.5px;margin:18px 0 8px;font-weight:700;color:#111827}
+  p{margin:8px 0}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;
+    background:#eef1f6;border:1px solid #e0e5ec;border-radius:4px;padding:1px 5px;color:#26303d;word-break:break-all}
+  ul,ol{margin:8px 0;padding-left:22px}
+  li{margin:4px 0}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin:14px 0}
+  .grid{display:grid;gap:12px}
+  .grid.two{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+  .grid.three{grid-template-columns:repeat(auto-fit,minmax(210px,1fr))}
+  table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);
+    border-radius:10px;overflow:hidden;margin:12px 0;font-size:13.5px}
+  th,td{padding:9px 12px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+  th{background:#f0f3f8;font-weight:700;color:#2b3440;font-size:13px;white-space:nowrap}
+  tr:last-child td{border-bottom:none}
+  td.ev{font-size:12.5px;color:#42506b;line-height:1.6}
+  .tag{display:inline-block;font-size:11.5px;font-weight:700;border-radius:5px;padding:1px 7px;
+    border:1px solid transparent;white-space:nowrap}
+  .tag.p1{color:var(--p1);background:var(--p1-bg);border-color:#f3c8c2}
+  .tag.p2{color:#8a5a10;background:var(--p2-bg);border-color:#ecd9ac}
+  .tag.p3{color:var(--p3);background:var(--p3-bg);border-color:#d8dde5}
+  .tag.ok{color:var(--ok);background:var(--ok-bg);border-color:#bfe3cf}
+  .tag.info{color:var(--accent);background:var(--accent-soft);border-color:#c9daff}
+  .num{font-variant-numeric:tabular-nums;color:var(--ink-3);font-weight:700;white-space:nowrap}
+  .stat{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+  .stat b{display:block;font-size:24px;line-height:1.2;color:#111827}
+  .stat span{font-size:12.5px;color:var(--ink-3)}
+  .toc{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 20px;margin:26px 0 0}
+  .toc ol{columns:2;column-gap:28px;margin:6px 0 0;padding-left:20px}
+  .toc a{color:#243b6b;text-decoration:none}
+  .toc a:hover{text-decoration:underline}
+  .flow{display:flex;flex-wrap:wrap;align-items:stretch;gap:8px;margin:10px 0}
+  .flow .node{flex:1 1 150px;background:#f7f9fc;border:1px solid #dde4ee;border-radius:8px;padding:9px 11px;font-size:12.5px}
+  .flow .node b{display:block;font-size:13px;color:#1f2937;margin-bottom:2px}
+  .arrow{align-self:center;color:#98a4b6;font-weight:700}
+  .note{border-left:4px solid var(--accent);background:var(--accent-soft);border-radius:0 8px 8px 0;padding:11px 15px;margin:14px 0;font-size:13.5px;color:#22314d}
+  .warn{border-left:4px solid var(--p2);background:var(--p2-bg);border-radius:0 8px 8px 0;padding:11px 15px;margin:14px 0;font-size:13.5px;color:#5c3d0a}
+  footer{margin-top:50px;padding-top:18px;border-top:1px solid var(--line);color:var(--ink-3);font-size:12.5px}
+  @media (max-width:720px){.toc ol{columns:1}h1{font-size:24px}}
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <p class="kicker">Code &amp; Function Review</p>
+    <h1>一念（Touch）· 项目架构、业务逻辑与功能审查报告</h1>
+    <p>面向 macOS 14+ 的原生桌面启动器：启动器壳层、应用与文件搜索、截图与标注、Finder 超级右键、功能插件体系、统一主题与设置中心，另含一个独立的官网前端。</p>
+    <div class="meta">
+      <span>审查日期 2026-11-02</span>
+      <span>分支 <code style="background:none;border:none;color:#cfe0ff;padding:0">codex/fix-flow-calendar</code></span>
+      <span>238 个 Swift 文件 / 约 6.87 万行</span>
+      <span>5 个构建目标 + 1 个本地 Swift Package</span>
+      <span>结论：框架完整，恢复路径与安全边界是主要短板</span>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+
+<div class="toc">
+  <strong>目录</strong>
+  <ol>
+    <li><a href="#s1">总体结论</a></li>
+    <li><a href="#s2">项目概览与工程基线</a></li>
+    <li><a href="#s3">总体架构</a></li>
+    <li><a href="#s4">核心业务逻辑</a></li>
+    <li><a href="#s5">功能审查：问题清单</a></li>
+    <li><a href="#s6">与既有审查记录的对照</a></li>
+    <li><a href="#s7">改进路线建议</a></li>
+    <li><a href="#s8">附录：口径、证据与验收命令</a></li>
+  </ol>
+</div>
+
+<h2 id="s1">1. 总体结论</h2>
+
+<p>这个项目已经形成一套结构清晰、边界明确的 macOS 原生应用框架：<b>主应用只做壳层与协调，破坏性/系统级能力下沉到独立 XPC 服务与 Finder 扩展，可测的业务逻辑集中在本地 Swift Package</b>。插件协议（manifest 校验、状态机、生命周期、故障隔离）与截图「冻结选区 + 可恢复错误」两条主线设计得相当克制，属于同类项目里少见的完成度。</p>
+
+<p>但从「功能是否真的可用、失败后能不能恢复、安全边界能不能站住」三个角度看，当前实现仍存在一批成体系的问题，集中在五处：</p>
+
+<div class="grid two">
+  <div class="stat"><b>1</b><span>破坏性操作（剪切移动、文件新建）的<b>请求来源不可认证</b>，中继目录只认证「同用户 + 普通文件」，同用户任意进程可伪造请求或篡改目标路径，形成 confused deputy。</span></div>
+  <div class="stat"><b>2</b><span><b>恢复路径缺失</b>：截图 XPC 客户端熔断后无解药（<code>healthCheck</code> 只在测试里调用）、文件索引重建失败后 store 悬空且永不自愈、中继冲突解决链路缺少进程内触发。</span></div>
+  <div class="stat"><b>3</b><span><b>状态不一致</b>：插件注册失败的插件仍留在启动页且拖拽排序会错位；每日任务存在两个互不协调的写者；关闭截图历史时「不留文件」语义失效。</span></div>
+  <div class="stat"><b>4</b><span><b>主线程承担了本应下沉的工作</b>：启动期同步建库/迁移、搜索结果同步取磁盘图标、截图全尺寸解码与编码、剪贴板 0.35s 轮询。</span></div>
+  <div class="stat"><b>5</b><span><b>证据链与文档脱节</b>：验收记录声称的修复与当前代码不一致（通知权限刷新），关键回归测试是源码字符串断言，仓库里还跟踪着 1049 个 <code>node_modules</code> 文件。</span></div>
+  <div class="stat"><b>结论</b><span>这不是「功能没做完」，而是<b>做完的功能在异常路径上不可靠、不可诊断、不可恢复</b>。建议下一阶段把预算放在安全与恢复，而不是继续加功能。</span></div>
+</div>
+
+<div class="note"><b>与项目自身结论的一致性：</b>仓库内 <code>docs/verification/2026-07-26-code-function-ux-audit.md</code> 已得出方向一致的判断（「主要风险不是编译错误，而是破坏性操作缺少事务与身份认证、恢复路径不完整」）。本报告在其基础上重新独立取证，更新了修复进度，并补充了该文档未覆盖的搜索索引、插件状态一致性、截图内存与工程卫生等问题。</div>
+
+<h2 id="s2">2. 项目概览与工程基线</h2>
+
+<h3>2.1 产品定位与产品原则</h3>
+<p>「一念」（工程名 <code>Touch</code>）是 macOS 桌面启动器：<code>Option + Space</code> 呼出启动面板，提供应用/文件/动作三模式搜索、11 个功能插件、截图工作流、Finder「超级右键」、统一主题与设置中心。<code>AGENTS.md</code> 明确了五条产品原则：快速（呼出与搜索不被后台任务阻塞）、原生、可恢复、可测试、统一视觉。</p>
+
+<h3>2.2 技术栈与部署基线</h3>
+<table>
+  <tr><th>维度</th><th>选择</th></tr>
+  <tr><td>语言 / 并发</td><td>Swift 6，启用严格并发检查；跨线程回调显式隔离</td></tr>
+  <tr><td>UI</td><td>SwiftUI 页面与组件；AppKit 负责 <code>NSPanel</code>、窗口控制、全局快捷键、Finder/系统交互</td></tr>
+  <tr><td>系统能力</td><td>ScreenCaptureKit、Vision、Core Image/Graphics、ImageIO、SQLite3、FSEvents、EventKit、CryptoKit、ServiceManagement、Security（Keychain / 代码签名校验）</td></tr>
+  <tr><td>进程隔离</td><td>XPC：<code>ScreenshotService</code>（截图/识别/渲染/历史）、<code>FileActionService</code>（文件动作）；Finder Sync Extension</td></tr>
+  <tr><td>部署目标</td><td>所有 target 统一 <code>macOS 14.0</code>（<code>Scripts/check-deployment-targets.sh</code> 校验）</td></tr>
+  <tr><td>工程生成</td><td>XcodeGen（<code>project.yml</code>）；日常只用现有 <code>Touch.xcodeproj</code></td></tr>
+  <tr><td>测试</td><td>XCTest + Swift Testing；Package 内 10 个测试 target</td></tr>
+  <tr><td>签名</td><td>Debug 使用稳定的 Apple Development 身份（保住 TCC 授权）；Release 走 ad-hoc 双架构 + DMG</td></tr>
+</table>
+
+<h3>2.3 工程结构</h3>
+<table>
+  <tr><th>Target / 目录</th><th>职责</th><th>Swift 文件数</th></tr>
+  <tr><td><code>Touch</code>（主应用 / <code>TouchApp</code>）</td><td>启动器壳层、搜索协调、功能区面板、设置中心、截图协调与 UI、主题</td><td>79</td></tr>
+  <tr><td><code>TouchKit</code>（本地 Swift Package）</td><td>插件协议、核心模型、11 个功能插件、两个服务协议与核心</td><td>76</td></tr>
+  <tr><td><code>ScreenshotService</code>（XPC）</td><td>采集、冻结帧、标注渲染、OCR/条码、文件存储、历史与保留策略</td><td>3</td></tr>
+  <tr><td><code>FileActionService</code>（XPC）</td><td>新建文件/文件夹、复制路径、打开终端、剪切移动</td><td>3</td></tr>
+  <tr><td><code>FinderExtension</code></td><td>Finder 右键菜单与动作派发（沙盒进程）</td><td>2</td></tr>
+  <tr><td><code>TouchTests</code> / <code>TouchUITests</code></td><td>主应用单元测试与 UI 测试</td><td>25 / 7</td></tr>
+  <tr><td><code>Website</code></td><td>独立官网（Vite + React 19，纯静态，Cloudflare Pages）</td><td>—（src 约 700 行 JSX）</td></tr>
+  <tr><td><code>docs/superpowers</code></td><td>权威设计规格与分阶段实施计划；<code>docs/verification</code> 为验收记录</td><td>—（36 个文档）</td></tr>
+</table>
+
+<h3>2.4 当前工作树状态（审查时快照）</h3>
+<table>
+  <tr><th>项</th><th>实测值</th><th>说明</th></tr>
+  <tr><td>分支</td><td><code>codex/fix-flow-calendar</code></td><td>最近提交为官网重设计 <code>fbf5ff3</code></td></tr>
+  <tr><td>工作树改动</td><td>1176 项（其中 92 个 <code>.swift</code> 文件）</td><td>大量功能与修复尚未提交，当前状态不能等同于任一提交点</td></tr>
+  <tr><td>未跟踪文件</td><td>108 项</td><td>含 5 个 DMG（<code>Artifacts/</code>）、<code>.playwright-cli/</code> 日志、Markdown 阅读器字体资源等</td></tr>
+  <tr><td>仓库卫生</td><td>1049 个 <code>node_modules</code> 文件被跟踪且未被忽略</td><td>根目录 <code>package.json</code> 的 <code>codex</code> 依赖整棵树进了版本库；工作区已删但 HEAD 仍在，造成 11.5 万行「删除」噪音</td></tr>
+  <tr><td>其它已跟踪产物</td><td><code>output/</code>（26 个文件，22 MB 图片）、根目录 3 个预览 HTML</td><td>设计过程产物混入版本库</td></tr>
+  <tr><td>构建缓存</td><td><code>.build/</code> 5.5 GB（已忽略）、<code>.worktrees/</code> 254 MB（已忽略）</td><td>本地占用，非提交问题</td></tr>
+</table>
+
+<div class="warn"><b>审查口径提示：</b>结论对应上表的<b>工作区当前内容</b>（含未提交改动），而非某个提交点。行号证据均指向当前工作区文件。</div>
+
+<h2 id="s3">3. 总体架构</h2>
+
+<h3>3.1 进程与目标拓扑</h3>
+<div class="flow">
+  <div class="node"><b>主应用 Touch</b>启动器面板（NSPanel + SwiftUI）· 搜索协调 · 功能区与插件生命周期 · 设置与主题 · 截图 UI 与编排 · 中继接收端</div>
+  <div class="arrow">⇄</div>
+  <div class="node"><b>ScreenshotService.xpc</b>ScreenCaptureKit 采集 · 冻结帧 · 标注渲染 · Vision OCR/条码 · 文件存储 · 历史与保留</div>
+  <div class="arrow">⇄</div>
+  <div class="node"><b>FileActionService.xpc</b>新建文件/文件夹 · 复制路径 · 打开终端 · 剪切移动（含跨卷校验）· 操作幂等状态</div>
+</div>
+<div class="flow">
+  <div class="node"><b>FinderExtension</b>沙盒 Finder Sync：构建右键菜单、捕获 Finder 上下文、发起动作</div>
+  <div class="arrow">→</div>
+  <div class="node"><b>ActionRelay 文件中继</b>原子请求/响应/取消文件 + DistributedNotification + <code>activates = false</code> 后台唤起主应用</div>
+  <div class="arrow">→</div>
+  <div class="node"><b>主应用 RelayHost</b><code>drainPendingRequests()</code> → 转交 FileActionService.xpc → 写回响应 → Finder 轮询取回</div>
+</div>
+
+<h3>3.2 模块依赖分层</h3>
+<table>
+  <tr><th>层</th><th>模块</th><th>关键内容</th></tr>
+  <tr><td>协议层</td><td><code>TouchFeatureAPI</code></td><td><code>FeaturePlugin</code> / <code>FeatureManifest</code> / <code>FeatureState</code> / <code>FeatureActionResult</code> / <code>FeatureStorage</code> / <code>TextWorkflow</code> / <code>KeyboardShortcut</code></td></tr>
+  <tr><td>核心层</td><td><code>TouchCore</code></td><td><code>FeatureRegistry</code>（actor）、偏好与存储工厂、应用目录与搜索排名、SQLite 文件索引、FSEvents、主题模型、热键映射</td></tr>
+  <tr><td>功能插件层</td><td>11 个 <code>*Feature</code></td><td>Finder、Screenshot、SuperRight、DailyTask、Pomodoro、HolidayCalendar、MarkdownPreview、ParserTools、Clipboard、Translation、OCR</td></tr>
+  <tr><td>服务层</td><td><code>*ServiceProtocol</code> + <code>*ServiceCore</code></td><td>截图与文件动作的版本化 <code>Codable</code> 信封、XPC 接口、服务端核心实现</td></tr>
+  <tr><td>应用层</td><td><code>TouchApp</code></td><td>App / Launcher / Search / Screenshot / FeatureArea / Settings / Appearance / SuperRight</td></tr>
+</table>
+
+<h3>3.3 数据与存储布局</h3>
+<table>
+  <tr><th>数据</th><th>位置 / 载体</th><th>备注</th></tr>
+  <tr><td>文件搜索索引</td><td><code>~/Library/Application Support/Touch/Search/file-index.sqlite</code></td><td>表 <code>files</code> + FTS5（trigram 与短词表）+ 6 个同步触发器；损坏库隔离重命名为 <code>file-index.corrupt-&lt;ms&gt;.sqlite</code></td></tr>
+  <tr><td>截图产物与历史</td><td><code>…/Touch/Features/me.touch.screenshot/</code></td><td><code>Captures/</code>、<code>Frozen/</code>、<code>Projects/</code>、<code>.Trash/</code>；历史 SQLite（v2、WAL）</td></tr>
+  <tr><td>剪贴板历史</td><td><code>…/Features/(&lt;clipboard plugin&gt;)/history.sqlite</code></td><td>内容 AES-GCM 加密，密钥存 Keychain；WAL + <code>secure_delete</code></td></tr>
+  <tr><td>插件配置</td><td>UserDefaults 键 <code>me.touch.features.&lt;pluginID&gt;.configuration[.backups]</code></td><td>经 <code>FeatureStorageFactory</code> 统一封装，含 schemaVersion 与备份历史</td></tr>
+  <tr><td>偏好与快捷键</td><td><code>feature-area.preferences.v1</code>、<code>launcher.custom-key-actions.v1</code>、<code>feature.global-shortcuts.v1</code>、<code>appearance.theme.v2</code></td><td>均由 <code>FeatureAreaStore</code> / <code>ThemeStore</code> 持有</td></tr>
+  <tr><td>超级右键中继与快照</td><td>Debug：<code>~/Library/Containers/me.touch.launcher.FinderExtension/Data/…/一念/SuperRight/</code></td><td>ActionRelay、<code>move-clipboard.json</code>、<code>move-conflict.json</code>、配置快照</td></tr>
+</table>
+
+<h2 id="s4">4. 核心业务逻辑</h2>
+
+<h3>4.1 启动与窗口生命周期</h3>
+<p>入口是手写的 <code>NSApplication</code> + <code>AppDelegate</code>（无 storyboard），<code>AppDelegate.init</code> 期间完成全部环境装配（含 20 余个 <code>--fixture</code>/<code>--measure-*</code> 命令行分支），<code>applicationDidFinishLaunching</code> 再依次接入状态栏、中继、各面板控制器与通知观察者，最后注册快捷键。</p>
+<ul>
+  <li><b>窗口层级：</b>启动器与功能区窗口统一 <code>level = .normal</code>，由当前点击/Key Window 决定前后；只有用户显式开启「置顶」的翻译/OCR/番茄钟窗口提升到 <code>.statusBar</code>。这与 <code>AGENTS.md</code> 的「点谁谁在前」约定一致。</li>
+  <li><b>呼出即失焦处理：</b>显示启动器前先 <code>prepareForPresentation()</code> 重置搜索状态；<code>hidesOnDeactivate</code> 在真机为真、UI 测试宿主下为假。</li>
+  <li><b>关闭结算：</b>功能区/设置窗口关闭后由 <code>settleAfterFeaturePanelClosed</code> / <code>settleAfterTouchWindowClosed</code> 判定「无任何可见窗口」再决定显示启动器或隐藏应用。</li>
+  <li><b>后台唤起：</b>Finder 动作与移动冲突走「不抢焦点」路径（<code>NSApp.hide(nil)</code>），不弹出启动器。</li>
+</ul>
+
+<h3>4.2 插件体系与状态机</h3>
+<p><code>FeatureRegistry</code> 是 actor，装机时按 id 去重并逐条校验 10 类 manifest 问题、Feature API 版本、最小宿主版本、required 能力，未通过者写入 <code>registrationErrors</code> 并整体丢弃。运行时状态机为 <code>unloaded → running → available</code>，异常分支落到 <code>restricted(message)</code> / <code>failed(message)</code> / <code>disabled</code>。单插件失败不影响其他插件；<code>perform</code> 默认 5 秒超时；生命周期钩子（仅截图插件实现）在启用时激活、禁用时回收，并对「钩子挂起期间被禁用」做补偿回滚。</p>
+<div class="note"><b>设计上的一处克制值得保留：</b>插件不直接持有窗口，只返回 <code>.presentPanel(featureID)</code> / <code>.requiresSetup(message)</code>，由宿主统一呈现 —— 这是「宿主不硬编码插件内部」的关键，后续新增功能应继续沿用。</div>
+
+<h3>4.3 快捷键体系</h3>
+<table>
+  <tr><th>类型</th><th>映射方式</th><th>冲突处理</th></tr>
+  <tr><td>启动器内单键</td><td><code>manifest.defaultShortcut.key</code>，偏好可覆盖（<code>FeatureAreaStore.shortcut(for:)</code> 强制去掉修饰键）</td><td>设置页占用时自动互换；自定义动作与功能键可互相让位</td></tr>
+  <tr><td>全局快捷键</td><td>Carbon <code>RegisterEventHotKey</code>，签名 <code>0x544F5543</code>；编号 1=启动器、2–4=截图模式、100+ 插件序号</td><td>预先校验启动器键、其它功能键、截图模式键；注册失败写入 <code>*RegistrationErrors</code> 供设置页展示</td></tr>
+  <tr><td>截图模式</td><td>默认仅注册「所有显示器」与「取色」，`region/window/fullScreen` 由功能级快捷键承担</td><td>同上</td></tr>
+</table>
+
+<h3>4.4 搜索：应用与文件</h3>
+<p><b>应用搜索</b>：<code>ApplicationCatalog</code>（actor）扫描 <code>~/Applications</code>、<code>/Applications</code>、<code>/System/Applications</code>，读 Info.plist 取本地化名并生成拼音/首字母，另用 <code>NSWorkspace</code> 补充已知与运行中应用；按 bundleIdentifier 去重、按使用频次加权排序。</p>
+<p><b>文件搜索</b>：自建 SQLite FTS5 索引承担全部职责（<b>文档声称的 Spotlight / <code>NSMetadataQuery</code> 实际未参与，全仓零引用</b>）。<code>FileIndexScanner</code> 在 detached 任务里用 <code>FileManager.enumerator</code> 按排除规则剪枝、每 500 条分批 upsert；<code>FileEventMonitor</code> 用 FSEvents（0.2s 延迟）驱动增量更新；查询按规范化长度分流：≥3 字符走 trigram FTS、1–2 且纯字母数字走短词表、否则回退 <code>LIKE</code>。索引不可用时仅文件模式降级报错，应用搜索不受影响。</p>
+
+<h3>4.5 截图：捕获 → 标注 → 导出 → 历史/钉图</h3>
+<ol>
+  <li><b>权限门与隐藏启动器</b>：<code>CGPreflightScreenCaptureAccess()</code> 为准，未授权且已请求过记为 <code>.denied</code>，恢复入口是系统设置深链。</li>
+  <li><b>冻结选区</b>：在呈现任何遮罩前先向服务请求所有显示器的冻结帧（未压缩 TIFF），主进程逐屏读入作为静止背景 —— 保证「所见即所截」。</li>
+  <li><b>交互标注</b>：标注模型是扁平数组 + 离线 redo 栈，坐标以虚拟桌面左上原点表达，提交时平移到选区原点随请求跨 XPC。</li>
+  <li><b>服务端出图</b>：<code>captureFrozen</code> 复用冻结帧裁切/拼接 → 标注合成（mosaic/blur/magnifier 先取快照，crop/beautify 在后处理改画布）→ 原子写盘 → 记录历史。</li>
+  <li><b>后置动作</b>：按策略复制、保存、直接进标注器、浮动缩略图；钉图从磁盘读原图按选区 frame 定位，1:1 时关闭插值。</li>
+  <li><b>历史与保留</b>：默认 30 天 / 500 张；淘汰移入 <code>.Trash/&lt;uuid&gt;/</code>，二次清理 <code>.Purge</code> 后删除。</li>
+</ol>
+
+<h3>4.6 超级右键：Finder → 中继 → XPC</h3>
+<p>Finder Sync 扩展是沙盒进程，无法直接 bootstrap 主应用包内的 XPC，因此采用文件中继：扩展写原子请求文件 → 发 DistributedNotification 并以 <code>activates = false</code> 唤起主应用 → 主应用 <code>drainPendingRequests()</code> 转交 XPC → 写回响应 → 扩展轮询取回。菜单每次右键重建（读配置快照 + 剪切快照），动作使用固定 selector 并在执行时重新捕获 Finder 上下文。</p>
+<p><b>剪切/粘贴移动</b>：<code>MoveClipboardSnapshot</code> 记录标准化 URL、<code>fileResourceIdentifier</code>、是否目录与 1 小时过期；同卷 <code>moveItem</code>，跨卷走「复制到隐藏临时路径 → 递归清单 + SHA-256 + 符号链接校验 → fsync → 原子改名发布 → 才删源」；有同名冲突时由主应用弹窗请求用户决策。服务端以 requestID 做幂等与协作取消，终态落盘供服务重启后重放。</p>
+
+<h3>4.7 其余功能插件要点</h3>
+<table>
+  <tr><th>插件</th><th>行为</th><th>持久化 / 依赖</th></tr>
+  <tr><td>每日任务</td><td>任务看板（状态/优先级/截止时间/分类），可「开始专注」联动番茄钟</td><td>FeatureStorage 快照；EventKit 只读</td></tr>
+  <tr><td>番茄钟</td><td>专注计时、完成提醒、卡片状态回显</td><td>内存态</td></tr>
+  <tr><td>假日历</td><td>节假日展示</td><td>内置数据</td></tr>
+  <tr><td>Markdown 预览</td><td>编辑 + 分栏预览；可设为一念为 <code>.md</code> 默认应用</td><td>打包 KaTeX 字体等 Reader 资源</td></tr>
+  <tr><td>解析工具</td><td>JSON / Base64 / JWT（HS256 签名验签）/ JSON↔YAML / JS 格式化</td><td>无</td></tr>
+  <tr><td>剪贴板</td><td>历史面板、收藏、去重、清空</td><td>加密 SQLite + Keychain</td></tr>
+  <tr><td>翻译</td><td>系统离线翻译（macOS 15+），禁止网络降级</td><td>由主应用注入 Session</td></tr>
+  <tr><td>OCR</td><td>选区识别工作台，识别后可复制/翻译</td><td>复用截图 XPC；产物用后即删</td></tr>
+</table>
+
+<h3>4.8 主题、设置与权限中心</h3>
+<p>主题以 <code>ThemeDefinition</code> 的语义令牌（panel/search/card/text/icon/shortcut/motion + 三档 accent）为核心，注册表实际包含<b>四套</b>（默认玻璃、黑夜、白天，另有定义在 <code>NightTheme.swift</code> 内的 graphite），未注册项静默回退默认玻璃。设置中心为 6 个分区的侧栏导航；<b>统一权限中心没有独立文件</b>，实现在 <code>GeneralSettingsView.permissionsContent</code>，覆盖屏幕录制、辅助功能、日历、通知、文件与目录访问、完全磁盘访问、Finder 扩展、登录项，功能详情页只提供跳转入口。</p>
+
+<h3>4.9 官网（Website）</h3>
+<p>纯静态 Vite + React 19 站点：单页（Hero / 体验 / 工作流 / 隐私 / 安装）+ 大图 Lightbox，下载地址由 <code>VITE_DOWNLOAD_URL</code> 注入，未配置时回退到页内 <code>#install</code>。站点遵循 <code>Website/AGENTS.md</code> 的约束（品牌只用「一念」、主宣传语固定、截图必须来自真实运行或既有验收截图、四角圆角）。实现层面较克制：<code>prefers-reduced-motion</code> 有处理、图片 lazy 加载、Lightbox 支持 Esc 且带 <code>role="dialog"</code>。</p>
+<ul>
+  <li><b>可观察问题：</b>Lightbox 未做焦点管理（打开后焦点不进入、关闭不归还），键盘用户会「跳出」对话框。</li>
+  <li><b>版本口径不一致：</b>官网版本号来自 <code>VITE_APP_VERSION</code>（默认「内测版」），与应用 <code>MARKETING_VERSION</code>（1.0）及设置页「更新/关于」的硬编码版本三者无单一事实源。</li>
+  <li><b>无 JS 兜底：</b>内容依赖 IntersectionObserver 添加 <code>is-visible</code>；JS 失败时首屏以下内容不可见。</li>
+</ul>
+
+<h2 id="s5">5. 功能审查：问题清单</h2>
+
+<p>问题按类别组织，每条给出 <code>文件:行号</code> 证据与影响。严重度定义沿用项目自身口径：<b>P1</b> = 可能造成数据损失、安全边界绕过、关键功能表现为无响应；<b>P2</b> = 功能不完整、恢复路径缺失、明显测试盲区；<b>P3</b> = 一致性、可维护性与较低频体验问题。</p>
+
+<div class="grid three">
+  <div class="stat"><b>11</b><span>P1 · 安全、数据完整与关键失效（5.1）</span></div>
+  <div class="stat"><b>39</b><span>P2 · 恢复路径、搜索、一致性、插件契约、截图资源（5.2–5.4）</span></div>
+  <div class="stat"><b>14</b><span>P3 · 主题、交互、可访问性与工程卫生（5.5）</span></div>
+</div>
+<p style="font-size:13px;color:#4c5563">合计 64 条编号问题（P1-1 ～ P1-11、P2-1 ～ P2-39、P3-1 ～ P3-14），另在 5.6 单列 5 条测试与验收证据类问题（T-1 ～ T-5）。问题编号可跨章节引用：批次路线图（第 7 节）中的编号即上表编号。</p>
+
+<h3>5.1 P1 · 安全、数据完整与关键失效</h3>
+<table>
+  <tr><th>编号</th><th>问题与证据</th><th>影响 / 建议</th></tr>
+  <tr>
+    <td class="num">P1-1</td>
+    <td><b>ActionRelay 中继缺少来源认证</b><br><span class="ev"><code>SuperRightFeature/FileActionServiceClient.swift:365-443, 480-503, 592-638</code></span></td>
+    <td>已加固为「同用户 + 普通文件 + 单硬链接 + 大小上限 + <code>O_NOFOLLOW</code> + 文件名=请求 ID + 0600/0700 + 响应 challenge」，但仍是文件队列，<b>没有 MAC、也无法校验对端身份</b>。同用户任意进程可伪造请求，由已签名主应用转交 XPC，形成 confused deputy。建议迁移可认证 IPC，或引入受控共享密钥 + 绑定（ID/版本/时间/过期/动作/载荷）的 MAC。</td>
+  </tr>
+  <tr>
+    <td class="num">P1-2</td>
+    <td><b>决定破坏性操作参数的两个文件缺少属主/inode 校验</b><br><span class="ev"><code>SuperRightFeature/MoveClipboard.swift:75-81, 156-173</code>（对比加固实现 <code>FileActionServiceClient.swift:654-686</code>）</span></td>
+    <td><code>move-conflict.json</code>、<code>move-clipboard.json</code> 以默认权限写入，读取时仅校验版本/过期/资源标识，不校验属主与 inode。<b>同用户进程改写冲突请求里的 destination，即可借主应用把用户剪切的文件搬到任意目录</b>。建议：与中继同等硬化（0600 + 属主 + inode + 完整性校验），并在冲突落盘后由 Finder 侧复核。</td>
+  </tr>
+  <tr>
+    <td class="num">P1-3</td>
+    <td><b>剪贴板「不可解密即删除」会销毁全部历史</b><br><span class="ev"><code>ClipboardFeature/EncryptedClipboardRepository.swift:44-51, 147, 156-172</code></span></td>
+    <td>密钥缺失时静默新建密钥，随后把无法解密的条目直接 <code>delete</code>。钥匙串重置、换机或签名变更即触发全量失效、一次性删光。建议：改为隔离保留 + 显式提示，而非静默重建密钥并删除数据。</td>
+  </tr>
+  <tr>
+    <td class="num">P1-4</td>
+    <td><b>截图 XPC 客户端熔断后无恢复路径</b><br><span class="ev"><code>ScreenshotFeature/ScreenshotClient.swift:415-419, 758-763</code>；<code>healthCheck</code> 仅被测试调用（<code>ScreenshotClient.swift:80</code>）</span></td>
+    <td>连续 3 次失败进入 <code>.isolated</code>，此后所有请求抛 <code>serviceIsolated</code>；唯一解药 <code>healthCheck</code> 在生产代码中无调用方，仅 <code>shutdown()</code> 能重置。截图/OCR/取色/钉图会一起静默失效，而 <code>featureState()</code> 仍显示可用。建议：为熔断增加定时半开探测与设置页可见状态。</td>
+  </tr>
+  <tr>
+    <td class="num">P1-5</td>
+    <td><b>截图会把自身窗口拍进画面（递归污染）</b><br><span class="ev"><code>ScreenshotServiceCore/ScreenCaptureEngine.swift:125-129, 135-141, 377, 662-683</code>；生产路径未给 <code>thumbnailWindowIDs</code>/<code>editorWindowIDs</code>/<code>pinnedWindowIDs</code> 赋值（仅测试赋值，见 <code>Tests/.../ScreenCaptureEngineTests.swift:448-450</code>）</span></td>
+    <td>默认排除集只排除服务自身 bundle；钉在桌面的截图、浮动缩略图、标注编辑器在任何后续截图里都会被原样拍入，「截图里套截图」。建议：主进程把自身窗口 ID 实时注入排除集。</td>
+  </tr>
+  <tr>
+    <td class="num">P1-6</td>
+    <td><b>单请求超时会击毙整条连接，连累并发请求</b><br><span class="ev"><code>ScreenshotFeature/ScreenshotClient.swift:569-580, 596-617</code></span></td>
+    <td>超时后 <code>connectionRecord = nil</code> + <code>invalidate()</code>，走 <code>connectionInterrupted → finishConnection</code> 把该连接上<b>所有</b>在途请求以 <code>.serviceInterrupted</code> 结束。取色器每次鼠标移动发出 5s 超时请求，一次慢采样即可连带击毙并发的捕获/导出（非幂等请求不可重试）。建议：超时只终结该请求，连接级失效另设阈值。</td>
+  </tr>
+  <tr>
+    <td class="num">P1-7</td>
+    <td><b>「关闭历史即不留文件」在生产中失效</b><br><span class="ev"><code>Services/ScreenshotService/ScreenshotServiceEndpoint.swift:486-487</code>；<code>ScreenshotServiceCore/ScreenshotRetentionController.swift:77-78</code></span></td>
+    <td>历史关闭时端点直接 <code>return</code>，导致保留控制器里负责删除文件的 <code>keepsFilesWhenDisabled = false</code> 分支永不执行。实测效果：用户在设置里关掉历史后，每次截图仍在 <code>Captures/</code> 永久留下原图与缩略图。建议：关闭历史时改走受 TTL 管理的临时产物，或显式走删除分支。</td>
+  </tr>
+  <tr>
+    <td class="num">P1-8</td>
+    <td><b>索引重建失败后 store 悬空且永不自愈</b><br><span class="ev"><code>TouchApp/Search/SearchEnvironment.swift:322-325, 356-364</code>；<code>TouchCore/FileIndexStore.swift:299-303</code></span></td>
+    <td><code>rebuildIndex</code> 先 <code>close()</code> 再重建；中途抛错时 <code>fileIndexStore</code> 仍指向已关闭的 actor，而恢复分支要求 <code>fileIndexStore == nil</code>，条件不成立 → 后续文件搜索持续失败，只能靠用户手动再次重建。建议：重建做成「新旧实例原子替换」，失败保留旧实例。</td>
+  </tr>
+  <tr>
+    <td class="num">P1-9</td>
+    <td><b>启动期在主线程同步建库与迁移</b><br><span class="ev"><code>TouchApp/App/AppDelegate.swift:169</code>；<code>SearchEnvironment.swift:189, 650</code>；<code>FileIndexStore.swift:54-148, 375-406</code></span></td>
+    <td><code>searchEnvironment</code> 在 <code>AppDelegate.init</code> 同步构造，actor 初始化（建表、迁移、全表 <code>UPDATE</code> 回填短词令牌、损坏库隔离）在主线程执行。大库首次升级会冻结启动，直接违背 <code>AGENTS.md</code>「启动与搜索不能被后台索引阻塞」。建议：索引存储改为惰性异步初始化。</td>
+  </tr>
+  <tr>
+    <td class="num">P1-10</td>
+    <td><b>插件注册失败静默丢弃，应用侧仍用未过滤列表</b><br><span class="ev"><code>TouchCore/FeatureRegistry.swift:76, 88-140</code>（<code>registrationErrors</code> 仅被测试引用，已 grep 核实）；<code>TouchApp/FeatureArea/FeatureAreaStore.swift:64, 121-126, 232-251</code></span></td>
+    <td>被拒插件仍出现在启动页与设置页；<code>plugins</code> 与 registry 的 <code>entries</code> 索引不一致，一旦有插件被拒，拖拽排序会改错功能；点击后异常被空 <code>catch</code> 吞掉，用户无任何反馈。建议：把 <code>registrationErrors</code> 上抛到设置页与日志，并让 UI 只渲染注册成功的集合。</td>
+  </tr>
+  <tr>
+    <td class="num">P1-11</td>
+    <td><b>主应用自身发出的中继请求缺少进程内触发路径</b><br><span class="ev"><code>SuperRightFeature/FileActionServiceClient.swift:589-607</code>（先发 DNC 再 <code>OpenConfiguration(activates:false)</code>）；<code>MoveClipboard.swift:213</code>；<code>AppDelegate.swift:900-903, 937-959</code></span></td>
+    <td>DistributedNotification 不会投递给发布进程自身（子代理已实测「NOT delivered to self」），真正执行入口只有 <code>applicationShouldHandleReopen</code> 兜底。<b>用户点「跳过冲突项 / 保留两者」后可能等满 6 秒超时，文件不移动。</b><span class="tag p2">需真机复核</span> 建议：在主应用内直接调用 <code>drainPendingRequests()</code>，不依赖外部通知。</td>
+  </tr>
+</table>
+
+<h3>5.2 P2 · 恢复路径、搜索索引与状态一致性（P2-1 ～ P2-22）</h3>
+<table>
+  <tr><th>编号</th><th>问题与证据</th><th>影响 / 建议</th></tr>
+  <tr><td class="num">P2-1</td><td><b>跨卷移动：删源失败留下未清理的目标副本</b><br><span class="ev"><code>FileActionServiceCore/FileActionServiceCore.swift:185-194, 104-109</code></span></td><td>发布副本成功、删源失败时只报 <code>failedItems</code>，副本留在目标目录且不清理。用户以为「没移动」而重试，形成同名两份。建议：失败时回滚已发布的目标，或在结果中明确「已复制未删除」并要求用户决策。</td></tr>
+  <tr><td class="num">P2-2</td><td><b>冲突分支部分成功后，冲突请求必然解析失败</b><br><span class="ev"><code>FileActionServiceCore.swift:73-87</code>；<code>Extensions/FinderExtension/FinderSync.swift:278-294</code>；<code>MoveClipboard.swift:205-208</code>；<code>AppDelegate.swift:981-991</code></span></td><td>预检后仍可能在循环中撞名，此时已移动部分项；Finder 只保存冲突请求不收敛剪贴板，用户确认后 <code>loadValid()</code> 因来源已消失抛 <code>sourceMissing</code>，而调用方只特判 <code>clipboardStateChanged</code> → 界面报「暂时无法完成移动」，两侧状态长期不一致。建议：冲突请求记录逐项状态，解析时允许「已移动项跳过」。</td></tr>
+  <tr><td class="num">P2-3</td><td><b>移动前无目标可写/空间预检，错误被折叠成一句话</b><br><span class="ev"><code>FileActionServiceCore.swift:104-108</code>；规格见 <code>docs/superpowers/specs/2026-07-25-super-right-cut-move-design.md</code></span></td><td>权限不足、空间不足、卷断开、只读目录全部显示同一条「无法移动该项目」，与规格要求的「可诊断恢复」不符。建议：执行前预检并把错误码透传到 Finder 侧结果面板。</td></tr>
+  <tr><td class="num">P2-4</td><td><b>Finder 动作失败只有提示音与日志</b><br><span class="ev"><code>FinderSync.swift:128-131, 157-159, 236-239, 294-297</code></span></td><td>新建文件/文件夹、终端、剪切、粘贴失败一律 <code>NSSound.beep()</code>；<code>failedItems.message</code> 从不呈现。用户无法区分「没执行 / 失败 / 已执行但报错」。建议：失败经中继回主应用展示轻量结果卡（不抢焦点）。</td></tr>
+  <tr><td class="num">P2-5</td><td><b>「剪切」开关与默认配置互相矛盾</b><br><span class="ev"><code>SuperRightFeature/SuperRightSettingsProvider.swift:175-176, 204-212</code>；<code>SuperRightConfiguration.swift:67-69, 205-214</code></span></td><td>设置页把剪切标记为「开发中」并以 <code>.constant(false)</code> 禁用开关，但默认配置里 <code>.cut.isEnabled = true</code>，菜单实际已暴露。用户既关不掉也读不懂真实状态。建议：让它成为真实可切换项，或从菜单移除。</td></tr>
+  <tr><td class="num">P2-6</td><td><b>中继 drain 忙等 + Requests 无 TTL</b><br><span class="ev"><code>FileActionServiceClient.swift:526-541, 688-702, 770-782</code></span></td><td><code>removeRequest/removeResponse</code> 用 <code>try?</code> 静默失败，而 <code>drainPendingRequests()</code> 外层是无 sleep 的 <code>while true</code>；删除失败即 100% CPU 忙等并反复重写响应。清理逻辑只扫 Responses/Cancellations，Requests 目录没有过期回收。建议：加删除失败退避、Requests TTL、以及残留自检（<code>AGENTS.md</code> §9 已要求检查 ActionRelay 残留）。</td></tr>
+  <tr><td class="num">P2-7</td><td><b>中继 6 秒超时未为冷启动预留</b><br><span class="ev"><code>FileActionServiceClient.swift:375, 428, 794-812</code>；<code>AppDelegate.swift:946-958</code></span></td><td>应用首次启动或长时间未运行时，设备上的首次 Finder 动作极易因超时只响一声、文件未创建。建议：区分冷启动与常驻两档超时，或先落地请求再异步执行。</td></tr>
+  <tr><td class="num">P2-8</td><td><b>App Group 未接入，路径两处硬编码</b><br><span class="ev"><code>SuperRightConfiguration.swift:378-397</code>；<code>FileActionServiceClient.swift:412-420</code>；<code>project.yml:148-152</code>；<code>Extensions/FinderExtension/FinderExtension.entitlements</code></span></td><td>entitlements 声明了 <code>group.me.touch.launcher.shared</code>，但代码里没有任何 <code>containerURL(forSecurityApplicationGroupIdentifier:)</code> 分支，中继与快照路径硬编码 Finder 扩展私有容器（两处独立拼装、无单一事实源）。Release 形态下沙盒策略或容器布局一变即整体失配。建议：抽成单一路径解析器，并让 Release 真正走 App Group。</td></tr>
+  <tr><td class="num">P2-9</td><td><b>「禁止移入自身/子目录」用字符串前缀判断</b><br><span class="ev"><code>FileActionServiceCore.swift:128-135</code>；<code>SuperRightConfiguration.swift:290-296</code></span></td><td>未解析符号链接、未做大小写与 <code>/var → /private/var</code> 归一，经符号链接指向来源子树时判定放行，最终只能靠执行报错兜底（跨卷分支已先复制）。建议：统一用标准化 + 解析符号链接后的路径做前缀比较。</td></tr>
+  <tr><td class="num">P2-10</td><td><b>失活时关闭一次性面板会重新弹出启动器并抢焦点</b><br><span class="ev"><code>AppDelegate.swift:909-912, 1061-1066, 1079-1093, 1140-1153, 1161-1167</code>；<code>LauncherPanelController.swift:86-95</code></span></td><td><code>applicationWillResignActive</code> 会 <code>close()</code> OCR/翻译窗口并触发 <code>settleAfterFeaturePanelClosed</code>，其判定缺少 <code>NSApp.isActive</code>，随后 <code>showLauncherForExplicitUserRequest()</code> 里的 <code>NSApp.activate()</code> 把应用拉回前台。用户 Cmd+Tab 离开时会被启动器打断。建议：结算逻辑补上「应用是否仍活跃」的判定（番茄钟面板已做，可复用）。</td></tr>
+  <tr><td class="num">P2-11</td><td><b>按启动器快捷键会「关闭」OCR/翻译工作台并丢失内容</b><br><span class="ev"><code>AppDelegate.swift:1164</code>（复用失活隐藏逻辑）；<code>OCRPanelController.swift:127, 148-154</code>；<code>TranslationPanelController.swift:157, 159-165</code></span></td><td>对 <code>closesWhenApplicationIsInactive</code> 的窗口执行的是 <code>close()</code> 而不是 <code>orderOut()</code>；一次误按热键即清空识别/译文，与「可恢复」原则冲突。建议：区分「失活隐藏」与「用户主动切换」两条路径，后者只隐藏不销毁。</td></tr>
+  <tr><td class="num">P2-12</td><td><b>更换全局快捷键失败时无回滚，旧绑定一并失效</b><br><span class="ev"><code>AppDelegate/../GlobalHotKeyController.swift:70, 95-102</code>；<code>AppDelegate.swift:1303-1316, 1318-1353</code></span></td><td><code>start()</code> 先 <code>stop()</code> 再注册，偏好已先落盘；若新组合被系统占用，注册抛错时旧绑定已被解绑，启动器/该功能快捷键彻底失灵，只剩一行错误文案。建议：先试注册成功再持久化，或失败时回滚旧组合。</td></tr>
+  <tr><td class="num">P2-13</td><td><b>快捷键录制期间吞掉所有 keyDown（含 Cmd+C/V/A）</b><br><span class="ev"><code>TouchApp/Settings/ShortcutRecorderView.swift:85-104, 107-112, 207-226</code></span></td><td>本地事件监听对按键一律 <code>return nil</code>（连同 Cmd/Option/Ctrl 组合），只有 Esc 或成功捕获才解除，点击别处不解除。录制中设置页其它输入框无法输入、复制粘贴失效，违背 <code>AGENTS.md</code>「文本编辑快捷键必须可用」。建议：只拦截无修饰键与预期修饰键组合，其余放行。</td></tr>
+  <tr><td class="num">P2-14</td><td><b>文件事件没有合并去抖，重扫风暴</b><br><span class="ev"><code>SearchEnvironment.swift:519-553</code>；<code>TouchCore/FileEventMonitor.swift:51-61</code>（<code>coalescedRoots</code> 仅被测试引用，已 grep 核实）</span></td><td>每个 FSEvents 事件直接触发「删子树 + 全量重扫」或单条 upsert；FSEvents 会同时上报文件与父目录，解压/构建/批量重命名会放大为反复全量重扫。建议：接入已有的 <code>coalescedRoots</code>，按 0.3–1s 时间窗合并。</td></tr>
+  <tr><td class="num">P2-15</td><td><b>子树删除走全表扫描，且与搜索争抢同一 actor</b><br><span class="ev"><code>FileIndexStore.swift:319-329</code>（<code>substr(path,1,length(?)+1)</code> 表达式无法命中索引）；调用点 <code>SearchEnvironment.swift:492, 528, 535, 549</code></span></td><td>索引是单 actor 串行，十万行量级下单次删除可达数十至数百毫秒，期间用户搜索排队等待。建议：为 <code>path</code> 建可用前缀索引或用 <code>root_path</code> 定位，并把删除与查询分到不同连接/actor。</td></tr>
+  <tr><td class="num">P2-16</td><td><b>启动对账「先清空后重扫」，且每次启动全量重写</b><br><span class="ev"><code>SearchEnvironment.swift:229-236, 397-423, 466-471</code></span></td><td>只要 <code>recordCount() &gt; 0</code> 就对每个根 <code>delete(root:)</code> 再整根重扫，期间该根搜索结果为空；进程中途退出会留下残缺索引。且对所有根无条件 <code>replacingExisting: true</code>，等于每次启动对文档/桌面/下载做一次全量删除 + 全量插入（含 FTS 触发器写放大）。建议：改为按 mtime 的差量对账。</td></tr>
+  <tr><td class="num">P2-17</td><td><b>短查询回退 <code>LIKE</code> 全表扫描</b><br><span class="ev"><code>FileIndexStore.swift:216-219, 238-249, 257</code></span></td><td>规范化后长度 &lt;3 且含非字母数字（如「a-」「第2」）时两个索引都不适用，回退 <code>LIKE '%…%'</code>；百万行下每敲一个键一次全表扫描。建议：短词表覆盖更宽的字符集，或对短查询强制走短词表 + 结果裁剪。</td></tr>
+  <tr><td class="num">P2-18</td><td><b>索引扫描无法取消 + 静默吞错导致索引漂移</b><br><span class="ev"><code>TouchCore/FileIndexScanner.swift:21, 43-58, 62, 71</code>；<code>SearchEnvironment.swift:523, 528, 535, 546, 549, 562</code></span></td><td>枚举循环从不检查 <code>Task.isCancelled</code>，且 <code>nextObject()</code> 本身不可中断，取消后旧遍历仍跑完整棵树；事件路径 6 处 <code>try?</code> 不上报诊断，失败后用户看到「索引已就绪」但记录已丢。建议：在批处理边界检查取消并上报失败计数。</td></tr>
+  <tr><td class="num">P2-19</td><td><b>应用目录只刷新一次，使用频次不持久化</b><br><span class="ev"><code>SearchEnvironment.swift:199-209</code>；<code>ApplicationCatalog.swift:51, 89-94</code></span></td><td><code>preparationTask</code> 记忆化且永不失效，新装/卸载/移动应用需重启才可见；<code>usage</code> 只在内存，重启即丢失，排序随会话漂移。建议：加轻量失效策略（时间或目录 mtime）并持久化频次。</td></tr>
+  <tr><td class="num">P2-20</td><td><b>结果无上限 + 主线程同步取图标；重建索引入口不可达</b><br><span class="ev"><code>SearchCoordinator.swift:115</code>；<code>SearchResultRow.swift:53-72, 152</code>；<code>AppDelegate.swift:491</code> 与 <code>SearchResultsView.swift:93</code>（<code>.rebuildTouchSearchIndex</code> 全仓无 <code>post</code>，已 grep 核实）</span></td><td>应用/动作搜索不设 limit，行视图在 body 中同步 <code>NSWorkspace.icon(forFile:)</code>，首屏 80 行即在主线程产生上百次磁盘 IO，直接冲击「呼出 P95 &lt; 120ms」；同时设置页/空结果页的重建入口实际无法触达。建议：限流 + 图标异步缓存 + 接通重建入口。</td></tr>
+  <tr><td class="num">P2-21</td><td><b>每日任务存在两个互不协调的写者</b><br><span class="ev"><code>TouchApp/FeatureArea/DailyTaskPanelController.swift:133-137, 233-236</code>；<code>DailyTaskFeaturePlugin.swift:244, 367</code></span></td><td>面板整份快照读写，设置页另持一份内存副本并全量保存；两者同时打开时任意一次保存都会抹掉对方改动，且保存失败无提示。建议：收敛到单一仓储，写操作走同一变更通道。</td></tr>
+  <tr><td class="num">P2-22</td><td><b>配置损坏静默降级且无备份；备份本身无上限并塞进 UserDefaults</b><br><span class="ev"><code>OCRFeature.swift:22-32, 99, 133</code>；<code>DailyTaskFeaturePlugin.swift:244, 367</code>；<code>FeatureStorageFactory.swift:64-85</code></span></td><td>解码失败或 schema 不符直接返回默认值，用户随后编辑即用旧 schema 覆盖真实配置；对比 SuperRight 会先 <code>backupConfiguration("migration-failed")</code>。另外每次备份追加一份完整快照到 defaults，永不裁剪、<code>reset</code> 也不清理，反复失败会持续膨胀 plist。建议：统一走带备份的迁移路径，备份改存文件并设上限。</td></tr>
+</table>
+
+<h3>5.3 P2 · 插件契约与状态一致性</h3>
+<table>
+  <tr><th>编号</th><th>问题与证据</th><th>影响 / 建议</th></tr>
+  <tr><td class="num">P2-23</td><td><b>只有 <code>perform</code> 有超时；<code>initialState</code> 与生命周期钩子可无限等待</b><br><span class="ev"><code>TouchCore/FeatureRegistry.swift:151-158, 164-201, 314-336</code></span></td><td><code>load()</code> 串行 await 每个插件的 <code>initialState()</code>，任一插件卡住（EventKit 授权弹窗、XPC）会让整个功能区长期停在 unloaded，该功能锁死在 running。建议：为 initialState 与钩子同样设定超时，并把 load 改为有限并发。</td></tr>
+  <tr><td class="num">P2-24</td><td><b>错误被统一替换为泛化文案，真实原因丢失</b><br><span class="ev"><code>FeatureRegistry.swift:219-222</code>；<code>FeatureAreaStore.swift:551-553</code>；<code>ScreenshotCoordinator.swift:302-304</code></span></td><td>所有非超时错误 → <code>.failed("功能执行失败，请重试。")</code>；截图「已有任务进行中」（busy）也被降级为 failed，用户只能反复重试。建议：保留错误类型与可读原因，UI 分层展示。</td></tr>
+  <tr><td class="num">P2-25</td><td><b>宿主版本兼容校验形同虚设</b><br><span class="ev"><code>FeatureRegistry.swift:51-55, 108-117, 353-356</code>；<code>AppDelegate.swift:326-340</code>（未传 hostCompatibility）</span></td><td><code>hostVersion</code> 硬编码 1.0.0，<code>minimumHostVersion</code> 门槛恒真，<code>maximumTestedHostVersion</code> 从不与宿主比对。未来宿主升级不会给出任何告警，「可扩展插件体系」的版本闸门实际不存在。建议：由 Bundle 版本注入 hostVersion，并在超上限时告警。</td></tr>
+  <tr><td class="num">P2-26</td><td><b>manifest 声明与实现不符，多数字段无人消费</b><br><span class="ev"><code>TouchFeatureAPI/FeatureManifest.swift:86</code>（<code>settingsPresentation</code> 仅定义）；<code>ClipboardModels.swift:86</code>、<code>TranslationFeature.swift:63</code> 声明 <code>firstPartyProvider</code> 但无 settingsProvider；<code>OCRFeature.swift:73</code>、<code>TranslationFeature.swift:66-68</code> 声明 <code>screenCapture</code> 却恒为 available；<code>ScreenshotFeaturePlugin.swift:24-31</code> 未声明 <code>screenCapture</code> 且 <code>executionMode</code> 仍为 <code>inProcess</code>（实际走 XPC）、<code>configurationSchemaVersion</code> 为 1（实际信封 2）</span></td><td>声明字段不可信，安全审计与统一权限页无法以 manifest 为依据；截图插件的能力与隔离方式声明反而与实际相反。建议：让声明参与校验（或删掉不用的字段），并修正截图/OCR/翻译的声明。</td></tr>
+  <tr><td class="num">P2-27</td><td><b>能力模型无法表达插件真实触及的系统能力</b><br><span class="ev"><code>FeatureManifest.swift:29-38</code>；<code>ClipboardModels.swift:85</code>（只声明 write）；<code>DailyTaskFeaturePlugin.swift:517</code>（EventKit 读取）</span></td><td>有 <code>pasteboardWrite</code> 没有 <code>pasteboardRead</code>，而剪贴板插件的主要隐私面正是「读剪贴板」；日历读取、全局热键、语言包下载均无对应能力项。建议：补齐能力枚举，让统一权限页与隐私说明可自动生成。</td></tr>
+  <tr><td class="num">P2-28</td><td><b>默认启动键冲突不校验，重复键静默不可达</b><br><span class="ev"><code>FeatureRegistry.swift:134-148</code>（仅 <code>setShortcut</code> 检测冲突）；<code>FeatureAreaStore.swift:144-150</code>（取首个匹配）</span></td><td>两个插件默认键相同、或偏好文件被手工改动时，后一个功能永远点不到且无任何提示。建议：装机时校验默认键唯一性，冲突走 registrationErrors。</td></tr>
+</table>
+
+<h3>5.4 P2 · 截图子系统的性能与资源（P2-29 ～ P2-39）</h3>
+<table>
+  <tr><th>编号</th><th>问题与证据</th><th>影响 / 建议</th></tr>
+  <tr><td class="num">P2-29</td><td><b>「保留钉住的截图」承诺无实现</b><br><span class="ev"><code>ScreenshotHistoryStore.swift:265-273</code>（<code>updatePinReferenceCount</code> 无生产调用方，仅测试）；<code>ScreenshotRetentionController.swift:289</code></span></td><td>钉图引用计数永远是 0，淘汰策略照常删除被钉住的截图，用户会看到「钉在桌面上的图被历史清理掉」。建议：钉图生命周期与历史引用计数打通。</td></tr>
+  <tr><td class="num">P2-30</td><td><b>每次截图对历史全表扫描并逐行 JSON 解码</b><br><span class="ev"><code>ScreenshotHistoryStore.swift:275-293</code>；<code>ScreenshotRetentionController.swift:60, 94-99</code></span></td><td><code>retentionCandidates</code> 无 SQL <code>LIMIT</code>，把全部有效行（含 <code>displays_json</code> 反序列化）读进内存后才截断到 100。库越大捕获响应越慢，逼近客户端超时。建议：把过滤与截断下推到 SQL。</td></tr>
+  <tr><td class="num">P2-31</td><td><b>主线程上的全尺寸解码/编码</b><br><span class="ev"><code>ScreenshotArtifactAnnotationPresenter.swift:74</code>；<code>ScreenshotPasteboardWriter.swift:73-78</code>；<code>ScreenshotPinWindowManager.swift:918-935</code>；<code>ScreenshotRecognitionResultPanel.swift:595-599</code></span></td><td>6K 截图复制或打开标注器时，主线程同步做 <code>NSImage(contentsOf:)</code> / <code>tiffRepresentation</code> → PNG，导致数百毫秒卡顿；滚动列表逐张读盘。建议：下沉到后台并做缩略图缓存。</td></tr>
+  <tr><td class="num">P2-32</td><td><b>同一截图二次钉图造成窗口泄漏与回调错杀</b><br><span class="ev"><code>ScreenshotPinWindowManager.swift:173-176</code></span></td><td>直接以 <code>artifact.id</code> 覆盖控制器且不关闭旧窗口；旧控制器的 <code>onClose</code> 会删掉字典里<b>新</b>的控制器。快速双击缩略图即可复现「桌面上两个钉图、字典里只剩一个」。建议：覆盖前先关闭旧窗口，或改用多值绑定。</td></tr>
+  <tr><td class="num">P2-33</td><td><b><code>CGContext(data: &amp;bytes)</code> 数组指针逃逸（未定义行为）</b><br><span class="ev"><code>ScreenshotServiceCore/ScreenCaptureEngine.swift:525-527</code>；<code>ScreenshotFeature/ScrollingCapture.swift:499-501</code>；<code>TouchApp/Screenshot/SelectionOverlayController.swift:1095-1096</code></span></td><td>把 <code>&amp;bytes</code> 交给 CGContext 后在调用返回<em>之后</em>继续 <code>draw</code> 写入。Swift 只保证该指针在调用期间有效，优化/大对象移动下可能出现静默像素错乱或崩溃（滚动截图的整屏帧风险最高）。建议：改用 <code>CGContext(data: nil)</code> 由 Core Graphics 分配，或 <code>withUnsafeMutableBytes</code> 包裹全部写入。</td></tr>
+  <tr><td class="num">P2-34</td><td><b>冻结与预览路径内存峰值失控</b><br><span class="ev"><code>ScreenCaptureEngine.swift:76-88, 244-261</code>；<code>ScreenshotFileStore.swift:293-306</code>；<code>SelectionOverlayController.swift:392-404</code></span></td><td>先并行抓下<b>所有</b>显示器整屏 CGImage 再落盘；落盘用 <code>NSMutableData</code> 持有整幅未压缩 TIFF（6K 屏约 81 MB/屏）；主进程再把每屏 TIFF 全解进内存。双 6K 屏一次选区即可在两侧各出现数百 MB 峰值。建议：逐屏流式处理，主进程只保留裁剪后的区域。</td></tr>
+  <tr><td class="num">P2-35</td><td><b>XPC 取色返回预乘 RGB，颜色偏暗且与遮罩内取色不一致</b><br><span class="ev"><code>ScreenCaptureEngine.swift:339-349, 525-533</code>；<code>SelectionOverlayController.swift:1099-1103</code>；<code>ColorPickerLoupeView.swift:75-80</code></span></td><td>服务端用 <code>premultipliedLast</code> 生成字节后直接把 <code>rgba[...]</code> 当 R/G/B 上报，而遮罩内取样器做了反预乘。半透明/毛玻璃区域取色会偏暗，放大镜色块同样失真。建议：统一做反预乘。</td></tr>
+  <tr><td class="num">P2-36</td><td><b>窗口吸附取「数组里第一个命中」，无层序依据</b><br><span class="ev"><code>TouchApp/Screenshot/WindowSnapResolver.swift:28-44</code>；<code>ScreenCaptureEngine.swift:768-781</code>；<code>SelectionOverlayController.swift:369-380</code></span></td><td>不含 z-order/layer，且会把窗口 frame 膨胀为含阴影矩形参与命中，导致吸附到被遮挡或邻近的大窗口，用户选的与实际抓的不是同一个。建议：引入窗口层序与「仅取最上层命中」。</td></tr>
+  <tr><td class="num">P2-37</td><td><b>客户端超时后服务端产物成为孤儿</b><br><span class="ev"><code>ScreenshotServiceEndpoint.swift:453-479</code>；<code>TouchApp/Screenshot/ScreenshotCoordinator.swift:1063-1074, 1131-1142</code></span></td><td>超时/失效不会送达 <code>cancel</code>，服务端仍会跑完并写文件与历史；而清理逻辑挂在「拿到 artifact 之后」，拿不到就永不执行，冻结 TIFF 仅靠「下次成功冻结时清理 1 小时以上的旧帧」被动回收。建议：服务端为每个请求设 TTL 与自清理，或让超时路径也发取消。</td></tr>
+  <tr><td class="num">P2-38</td><td><b><code>shutdown()</code> 与失效回调可能对同一 continuation 双重 resume</b><br><span class="ev"><code>ScreenshotFeature/ScreenshotClient.swift:56-70, 596-617</code></span></td><td>先 <code>invalidate()</code> 再逐个结束 <code>pendingRequests</code>；若 invalidationHandler 在此期间触发 <code>finishConnection</code>，同一批 continuation 会被 resume 两次 → Swift 运行时 continuation misuse 崩溃。当前靠 NSXPC 回调异步侥幸规避。建议：以「一次性摘取 + 状态标志」保证只结算一次。</td></tr>
+  <tr><td class="num">P2-39</td><td><b>剪贴板监听无内容类型过滤，且与插件启停脱钩</b><br><span class="ev"><code>TouchApp/FeatureArea/ClipboardPanelController.swift:346-348, 514-529</code>；<code>FeatureAreaStore.swift:263-277</code>；<code>AppDelegate.swift:884</code></span></td><td>面板控制器 init 即启动 0.35s 轮询，直接取 <code>.string</code>/<code>.png</code>，全项目没有 <code>org.nspasteboard.Concealed/Transient/AutoGenerated</code> 过滤；禁用该插件不会停止监听，只有应用退出才停。这对隐私敏感（会把密码管理器等标记为「不外传」的内容收进历史）。建议：加类型过滤 + 监听随插件启停。</td></tr>
+</table>
+
+<h3>5.5 P3 · 主题、交互与可访问性</h3>
+<table>
+  <tr><th>编号</th><th>问题与证据</th><th>影响 / 建议</th></tr>
+  <tr><td class="num">P3-1</td><td><b>硬编码颜色绕过主题令牌</b><br><span class="ev"><code>TouchApp/Settings/GeneralSettingsView.swift:314, 331, 335, 353, 374, 392, 450, 510, 514, 526, 669, 678, 695, 704</code>（约 15 处 <code>.green</code>/<code>.red</code>）；<code>FeatureAreaSettingsView.swift:95</code>、<code>ShortcutRecorderView.swift:77</code>、<code>FeatureCardView.swift:99, 118</code>；<code>OCRFeature.swift:88, 110-113, 143</code>（设置页直接丢弃 context）</span></td><td>违背 <code>AGENTS.md</code> §7「不得硬编码颜色、优先复用语义令牌」；<code>theme.text.success/failure</code> 形同闲置，深色/石墨主题下对比度无统一保障。建议：权限状态、成功/失败语义改走令牌。</td></tr>
+  <tr><td class="num">P3-2</td><td><b>顶部拖动区默认铺满整宽，覆盖原生红黄绿按钮区</b><br><span class="ev"><code>TouchApp/Appearance/GlassBackground.swift:262-284, 290-296</code>；<code>OCRPanelController.swift:106-111</code>（唯一内缩 70/80）</span></td><td><code>hitTest</code> 无条件返回自身并 <code>performDrag</code>，而设置窗与多数面板用默认值，标题文字与右侧按钮区都可能被拖动吞掉，与「只能从标题栏拖动、边界清晰」的约定不符。建议：拖动层避开按钮区并只覆盖空白标题栏。</td></tr>
+  <tr><td class="num">P3-3</td><td><b>快捷键录制与主菜单、VoiceOver 语义仍不完整</b><br><span class="ev"><code>AppDelegate.swift:736-761</code>（主菜单只装「编辑」，无应用/窗口菜单）；<code>FeatureGridView.swift:910-1007</code>（空快捷键槽只能右键）；<code>SearchQueryField.swift:42-43</code></span></td><td>Cmd+Q/Cmd+W/Cmd+H 等系统标准快捷键缺失；空槽不可键盘聚焦；搜索框缺少稳定可访问名称与模式提示。建议：补全主菜单、把空槽改为可聚焦按钮并补 accessibilityValue/label。</td></tr>
+  <tr><td class="num">P3-4</td><td><b>「减少动态效果」未被完整遵守</b><br><span class="ev"><code>HolidayCalendarPanelController.swift:128, 132, 902</code>（全文件无 <code>accessibilityReduceMotion</code>）；<code>--reduce-transparency</code>/<code>--reduce-motion</code> 仅启动器与标注编辑器生效</span></td><td>系统开启减弱动态后假日历仍有动画；fixture 覆盖不一致，验收时无法覆盖全部页面。建议：统一从环境读取 reduceMotion 并贯通到各面板。</td></tr>
+  <tr><td class="num">P3-5</td><td><b>主题注册表四套（规格三套），未注册主题静默回退</b><br><span class="ev"><code>TouchApp/Appearance/ThemeRegistry.swift:8-23</code>；<code>NightTheme.swift:80</code>（graphite 定义藏在黑夜主题文件内）</span></td><td><code>Dictionary(uniqueKeysWithValues:)</code> 遇重复 id 会直接 trap；<code>definition(for:)</code> 对未注册主题静默回退默认玻璃，主题配置写错表现为「切换无效果」。建议：注册表与规格对齐、去重改为显式报错。</td></tr>
+  <tr><td class="num">P3-6</td><td><b>截图快捷键控制器 <code>identifier = 2</code> 是死代码</b><br><span class="ev"><code>AppDelegate.swift:173, 1409-1446, 1449-1451</code></span></td><td><code>registerScreenshotShortcuts</code> 从不 <code>start()</code> 该控制器，只在注销时 <code>stop()</code>。编号 2 会误导维护者以为存在独立绑定。建议：删除或补上真实注册。</td></tr>
+  <tr><td class="num">P3-7</td><td><b>两处窗口关闭结算逻辑重复实现，共用同一 task 变量</b><br><span class="ev"><code>AppDelegate.swift:1079-1093</code> 与 <code>1226-1242</code>，共用 <code>windowCloseSettlementTask</code>（<code>:192</code>）</span></td><td>判定条件逐字重复（仅末态动作不同），互相 <code>cancel</code> 可能漏跑结算；关闭瞬间 keyWindow 归属不稳，易误判「还有可见窗口」。建议：抽出单一结算函数，参数化末态动作。</td></tr>
+  <tr><td class="num">P3-8</td><td><b>每秒卡片状态定时器无条件写 <code>@Published</code>，且非番茄钟功能状态语义错误</b><br><span class="ev"><code>AppDelegate.swift:1195-1218</code>；<code>FeatureAreaStore.swift:168-187</code>；<code>FeatureCardView.swift:103</code></span></td><td>番茄钟打开时启动器每秒整树重绘；<code>panelPresence</code> 对非番茄钟功能恒返回 <code>.retained</code>，OCR/翻译等「失活即关」的窗口被标成「后台待命」。建议：加等值比较、按窗口真实生命周期上报 presence。</td></tr>
+  <tr><td class="num">P3-9</td><td><b>版本号三处不一致</b><br><span class="ev"><code>GeneralSettingsView.swift:839</code>（关于页硬编码「版本 0.1.0」）；<code>:771</code> 已改为读 Bundle；<code>project.yml:62</code> <code>MARKETING_VERSION: 1.0</code>；官网 <code>Website/src/config.js:6</code></span></td><td>同一产品在三处显示不同版本，影响问题定位与用户反馈。建议：统一从 Bundle 读取，官网由构建时注入同一来源。</td></tr>
+  <tr><td class="num">P3-10</td><td><b><code>--show-launcher</code> 无显式分支，仅靠最后 <code>else</code> 兜底</b><br><span class="ev"><code>AppDelegate.swift:665-725</code>；<code>TouchUITests/LauncherSmokeTests.swift</code>（10+ 处依赖）</span></td><td>fixture 契约隐式且脆弱：一旦在长链中新增更宽的分支条件，这批 UI 测试会静默失去启动器而失败。建议：显式识别该参数。</td></tr>
+  <tr><td class="num">P3-11</td><td><b>失败诊断能力薄弱</b><br><span class="ev"><code>FileActionServiceProtocol/FileActionServiceEnvelope.swift:79-90</code>（<code>requestID: nil</code> 的 <code>malformedRequest</code> 在客户端必然转成 <code>responseMismatch</code>）；<code>Extensions/FinderExtension/FinderActionDispatcher.swift:6-20</code>（<code>ping()</code> 必然失败且无调用点）</span></td><td>真正的失败原因（协议漂移、载荷损坏）在日志与 UI 上被掩盖，违背「旧数据/请求的失败方式可诊断」。建议：为无法解析的请求保留可关联的诊断标识。</td></tr>
+  <tr><td class="num">P3-12</td><td><b>导出路径校验口径不一致</b><br><span class="ev"><code>ScreenshotServiceCore/ScreenshotArtifactFileController.swift:55-57</code>（仅校验绝对路径）vs <code>ScreenshotFileStore.swift:481-484</code>（拒绝 <code>..</code> 分量）</span></td><td>当前都由已签名客户端发起，尚不构成漏洞；但一旦放宽 XPC 客户端信任即放大为任意路径写入。建议：统一为最严格校验。</td></tr>
+  <tr><td class="num">P3-13</td><td><b>Finder 侧性能与作用域</b><br><span class="ev"><code>SuperRightFeature/SuperRightFeaturePlugin.swift:7-9</code>（监控根为 <code>/</code>）；<code>FinderSync.swift:38-44</code>；<code>MoveClipboard.swift:92-102</code></span></td><td>监控范围是根目录而非 Apple 建议的限定目录；每次右键重建菜单都读配置快照 + 剪切快照并对每个选中项做 <code>resourceValues</code> 查询，与「菜单构建 P95 &lt; 80ms」的门槛存在冲突风险。建议：菜单只读轻量缓存、身份校验后移到动作阶段。</td></tr>
+  <tr><td class="num">P3-14</td><td><b>仓库卫生：产物与依赖进入版本库</b><br><span class="ev">已跟踪 1049 个 <code>node_modules</code> 文件（<code>git ls-files node_modules</code>）、<code>output/</code> 26 个文件、根目录 3 个预览 HTML（<code>theme_preview.html</code> 等）</span></td><td>克隆体积与 diff 噪音被放大（当前工作树 1176 项改动中绝大多数是 node_modules 的删除）。建议：<code>.gitignore</code> 加 <code>node_modules/</code>、<code>output/</code>，并从索引移除；过程稿 HTML 移到 <code>docs/</code> 或删除。</td></tr>
+</table>
+
+<h3>5.6 T · 测试与验收证据的证明能力</h3>
+<table>
+  <tr><th>编号</th><th>问题与证据</th><th>影响 / 建议</th></tr>
+  <tr><td class="num">T-1</td><td><b>关键约束由源码字符串断言「证明」</b><br><span class="ev"><code>TouchTests/ThemeRegistryTests.swift:36-178</code>（含 <code>:144</code>）</span></td><td>XPC 调用方验证、日志隐私、终端白名单、权限中心、自定义控件主要通过 <code>source.contains(...)</code> 判断 —— 注释、死代码或被注释掉的实现都能让测试通过（<code>:144</code> 甚至断言「源码中<em>不</em>包含」真实实现）。建议：把这些约束提取为可注入 API 做行为测试，字符串断言降级为 lint。</td></tr>
+  <tr><td class="num">T-2</td><td><b>「已修复」结论与当前代码不一致</b><br><span class="ev"><code>docs/verification/2026-07-26-code-function-ux-audit.md:258-278</code> 声称通知权限刷新已修（2026-07-28）；实际 <code>GeneralSettingsView.swift:16-20</code> 的 <code>refresh()</code> 仍是空实现</span></td><td>验收记录不能作为「已完成」的证据链，且这类偏差会让后续排期错误。建议：验收条目绑定可执行的验证命令与提交号；对无法机器验证的条目明确标注「人工待确认」。</td></tr>
+  <tr><td class="num">T-3</td><td><b>高危路径缺少故障注入</b><br><span class="ev">既有审查 5.2 节列出的跨卷中断、空间不足、卷断开、删源前崩溃、Host 重启、同 requestID 重放、伪造中继请求等</span></td><td>上面 P1-1/P1-2/P2-1/P2-2 正是这些缺失测试的对应面。建议：用可注入文件系统执行器 + 临时 APFS/exFAT 映像建立集成测试。</td></tr>
+  <tr><td class="num">T-4</td><td><b>真实系统验收未闭环</b><br><span class="ev"><code>docs/verification/2026-07-26-code-function-ux-audit.md:755-761, 771-776</code></span></td><td>真实 Finder 剪切移动、屏幕录制拒绝后恢复、多屏/缩放/Space、GIF 长录制、VoiceOver、macOS 14 与 Intel 矩阵均未验收。建议：把这些列入阶段门槛，并保留命令、系统版本、硬件与结果证据。</td></tr>
+  <tr><td class="num">T-5</td><td><b>CI 只覆盖官网</b><br><span class="ev"><code>.github/workflows/deploy-website.yml</code>（唯一工作流）</span></td><td>Swift 侧没有自动化门禁，<code>swift test</code> 与部署目标检查靠手动执行。建议：至少对 TouchKit 单测与 <code>Scripts/check-deployment-targets.sh</code> 建 CI。</td></tr>
+</table>
+
+<h2 id="s6">6. 与既有审查记录的对照</h2>
+<p>下表把仓库内 2026-07-26 审查记录中列为「已修复 / 部分修复」的条目，与当前工作区代码逐条核对。</p>
+<table>
+  <tr><th>条目</th><th>记录声称</th><th>当前核实</th></tr>
+  <tr><td>跨卷移动完整性（复制→校验→原子发布→删源）</td><td>生产代码与单元回归完成</td><td><span class="tag ok">已核实</span> <code>FileActionServiceCore.swift:155-350</code> 确为清单 + SHA-256 + fsync + 原子改名；遗留「删源失败残留副本」（P2-1）与真实故障注入未做。</td></tr>
+  <tr><td>文件操作可取消与幂等重放（协议 v6）</td><td>状态查询、协作取消、跨重启重放完成</td><td><span class="tag ok">已核实</span> 协议版本、操作存储、取消标记与终态重放均在位；「真实长时跨卷复制下取消能否及时抵达」仍待实机验收。</td></tr>
+  <tr><td>ActionRelay 边界加固</td><td>部分修复，尚未关闭</td><td><span class="tag ok">已核实</span> 加固项（<code>O_NOFOLLOW</code>、单硬链接、0600/0700、challenge）符合记录；剩余风险如实保留为 P1-1，并新增 P1-2（冲突/剪贴板文件未同等硬化）。</td></tr>
+  <tr><td>通知权限状态刷新</td><td>2026-07-28 代码与定向测试已完成</td><td><span class="tag p1">不一致</span> <code>refresh()</code> 仍为空实现，且测试断言源码中不含真实读取实现（T-2）。</td></tr>
+  <tr><td>日历权限状态映射与恢复路径</td><td>2026-07-28 代码与构建完成</td><td><span class="tag p3">未逐行复核</span> 相关状态映射需在真机切换系统权限后确认。</td></tr>
+  <tr><td>钉图清晰度与缩放行为</td><td>已完成实现，视觉验收待真人确认</td><td><span class="tag p3">部分</span> 1:1 采样与缩放范围已实现；钉图持久化/引用保护仍未闭环（P2-29、P2-32）。</td></tr>
+</table>
+
+<h2 id="s7">7. 改进路线建议</h2>
+<table>
+  <tr><th>批次</th><th>目标</th><th>包含条目</th></tr>
+  <tr>
+    <td><b>第 1 批</b><br>安全与数据完整性</td>
+    <td>让破坏性操作可认证、可回滚、可诊断</td>
+    <td>P1-1、P1-2、P2-1、P2-2、P2-3、P2-6、P2-7、P2-8、P2-9、T-3</td>
+  </tr>
+  <tr>
+    <td><b>第 2 批</b><br>恢复路径</td>
+    <td>每个失败都能回到可用状态</td>
+    <td>P1-4、P1-7、P1-8、P1-11、P2-4、P2-10、P2-11、P2-12、P2-22、P2-23</td>
+  </tr>
+  <tr>
+    <td><b>第 3 批</b><br>主线程与索引</td>
+    <td>呼出与搜索不被后台工作阻塞</td>
+    <td>P1-9、P2-14、P2-15、P2-16、P2-17、P2-18、P2-19、P2-20</td>
+  </tr>
+  <tr>
+    <td><b>第 4 批</b><br>截图闭环</td>
+    <td>产物、历史、钉图、内存四条线收口</td>
+    <td>P1-5、P1-6、P2-29、P2-30、P2-31、P2-32、P2-33、P2-34、P2-37、P2-38</td>
+  </tr>
+  <tr>
+    <td><b>第 5 批</b><br>契约与一致性</td>
+    <td>让 manifest 与 UI 反映真实状态</td>
+    <td>P1-3、P1-10、P2-21、P2-24、P2-25、P2-26、P2-27、P2-28、P2-35、P2-36、P2-39</td>
+  </tr>
+  <tr>
+    <td><b>第 6 批</b><br>体验、主题与工程</td>
+    <td>统一视觉、可访问性与仓库卫生</td>
+    <td>P3-1 ～ P3-14、T-1、T-2、T-5、官网三项</td>
+  </tr>
+</table>
+<div class="note"><b>排序依据：</b>数据损失与安全边界优先于体验；「用户会以为操作成功但实际没成功」的路径优先于「功能缺失」；能被验收记录证明的修复优先于新功能。第 1、2 批完成后，才建议继续推进 <code>master-plan</code> 的阶段五（系统集成与更新）。</div>
+
+<h2 id="s8">8. 附录：口径、证据与验收命令</h2>
+
+<h3>8.1 本次审查的方法与证据口径</h3>
+<ul>
+  <li><b>取证方式：</b>直接阅读工作区源码与配置（含 <code>project.yml</code>、entitlements、Info.plist），配合全仓模式检索（<code>grep</code>）核对「某 API 是否有生产调用方」。凡标注 <code>文件:行号</code> 的结论均指向当前工作区文件。</li>
+  <li><b>已独立核实的关键判断（举其要）：</b><code>registrationErrors</code> 仅被测试引用；<code>updatePinReferenceCount</code> 无生产调用方；<code>.rebuildTouchSearchIndex</code> 全仓无 <code>post</code>；<code>healthCheck</code> 仅测试调用；<code>coalescedRoots</code> 仅测试调用；<code>NSMetadataQuery</code>/Spotlight 零引用；<code>NotificationPermissionState.refresh()</code> 为空实现；<code>node_modules</code> 1049 文件被跟踪。</li>
+  <li><b>标注「需真机复核」的条目：</b>P1-11（DistributedNotification 是否自投递、以及冷启动下中继是否必然超时）依赖运行时行为，建议在真机 Finder 场景复现后再定性。</li>
+  <li><b>未覆盖范围：</b>本次未运行 <code>swift test</code>、未执行 <code>xcodebuild</code> 构建、未做真实 Finder / 屏幕录制 / 多屏 / VoiceOver 验收，也未逐行复核标注编辑器（<code>AnnotationEditor*</code>）、字幕与渲染管线（<code>AnnotationRenderer</code>）、每日任务与日历面板的完整交互实现。因此本报告不对「当前代码能否通过既有测试」下结论。</li>
+</ul>
+
+<h3>8.2 建议的验收命令</h3>
+<pre style="background:#1f2430;color:#e6ecf7;border-radius:8px;padding:14px 16px;overflow:auto;font-size:12.5px;line-height:1.6"><code style="background:none;border:none;color:inherit;padding:0"># TouchKit 单元与集成测试
+swift test --package-path Packages/TouchKit
+
+# 部署目标一致性
+Scripts/check-deployment-targets.sh
+
+# 超级右键：构建 / 注册并重载 Finder / 状态 / 日志
+Scripts/test-super-right.sh build
+Scripts/test-super-right.sh reload
+Scripts/test-super-right.sh status
+Scripts/test-super-right.sh logs
+
+# 主应用与 UI 测试
+xcodebuild -project Touch.xcodeproj -scheme Touch -destination 'platform=macOS' test
+
+# 空白问题
+git diff --check</code></pre>
+<div class="warn"><b>报告结果的纪律（沿用 <code>AGENTS.md</code> §10）：</b>必须区分「单元测试通过」与「真实 Finder / 权限 / XPC / UI 验证通过」，不得把未执行的验证写成已通过；对高风险路径的修复，需同时提供生产代码修复、最小相关单元测试、故障或安全回归测试，以及对应的真实系统验证记录。</div>
+
+<footer>
+  <p>本报告基于 2026-11-02 的工作区快照生成，用于架构理解、问题定位与整改排期；不构成任何「已修复」或「已通过验收」的结论。</p>
+  <p>证据索引覆盖 <code>TouchApp/</code>、<code>Packages/TouchKit/</code>、<code>Services/</code>、<code>Extensions/</code>、<code>Website/</code>、<code>docs/</code> 与工程配置；问题编号（P1/P2/P3/T）可跨章节引用。</p>
+</footer>
+
+</div>
+</body>
+</html>

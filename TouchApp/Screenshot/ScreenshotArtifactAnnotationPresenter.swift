@@ -3,7 +3,12 @@ import ScreenshotFeature
 
 @MainActor
 protocol ScreenshotArtifactAnnotationPresenting: AnyObject {
+    var hasActivePresentation: Bool { get }
     func presentForAnnotation(_ artifact: ScreenshotArtifact) throws
+}
+
+extension ScreenshotArtifactAnnotationPresenting {
+    var hasActivePresentation: Bool { false }
 }
 
 @MainActor
@@ -104,6 +109,10 @@ final class BuiltInScreenshotArtifactAnnotationPresenter: ScreenshotArtifactAnno
         self.imageLoader = imageLoader
         self.projectLoader = projectLoader
         self.controllerFactory = controllerFactory
+    }
+
+    var hasActivePresentation: Bool {
+        !loadingArtifactIDs.isEmpty || !controllers.isEmpty
     }
 
     func presentForAnnotation(_ artifact: ScreenshotArtifact) throws {

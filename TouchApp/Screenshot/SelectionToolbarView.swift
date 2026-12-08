@@ -1,4 +1,5 @@
 import AppKit
+import ScreenshotFeature
 
 @MainActor
 protocol SelectionToolbarViewDelegate: AnyObject {
@@ -21,6 +22,7 @@ final class SelectionToolbarView: NSView {
     /// 由 Overlay 在工具栏窗口边界之外显示，避免提示文字被 44pt 高的工具栏裁掉。
     var onHoverTitleChanged: ((String?, CGFloat) -> Void)?
 
+    private let configuration: ScreenshotFeatureConfiguration
     private weak var delegate: SelectionToolbarViewDelegate?
     private let buttonStack = NSStackView()
     private let moreButton = SelectionToolbarButton(title: "", target: nil, action: nil)
@@ -39,7 +41,8 @@ final class SelectionToolbarView: NSView {
     /// 否则 NSSlider 的连续跟踪会在第一帧就被中断。
     var keepsOverlayFocusSuspended: Bool { optionsPopover.isShown }
 
-    init(delegate: SelectionToolbarViewDelegate) {
+    init(delegate: SelectionToolbarViewDelegate, configuration: ScreenshotFeatureConfiguration = .init()) {
+        self.configuration = configuration
         self.delegate = delegate
         super.init(frame: CGRect(origin: .zero, size: Self.preferredSize))
         identifier = NSUserInterfaceItemIdentifier("screenshot.selection.toolbar")
@@ -47,10 +50,10 @@ final class SelectionToolbarView: NSView {
         setAccessibilityIdentifier("screenshot.selection.toolbar")
         setAccessibilityLabel("截图工具栏")
         wantsLayer = true
-        layer?.backgroundColor = NSColor.white.cgColor
-        layer?.cornerRadius = 6
+        layer?.backgroundColor = ScreenshotChromePalette.surface.cgColor
+        layer?.cornerRadius = 10
         layer?.borderWidth = 0.5
-        layer?.borderColor = NSColor.black.withAlphaComponent(0.10).cgColor
+        layer?.borderColor = ScreenshotChromePalette.border.cgColor
         layer?.shadowColor = NSColor.black.cgColor
         layer?.shadowOpacity = 0.18
         layer?.shadowRadius = 8
@@ -109,6 +112,12 @@ final class SelectionToolbarView: NSView {
         addSubview(statusLabel)
     }
 
+    private func isVisible(_ item: SelectionToolbarItem) -> Bool {
+        if item == .pin { return configuration.showsPinAction }
+        if item.kind == .annotation || item.kind == .effect { return configuration.showsAnnotationToolbar }
+        return true
+    }
+
     private func configureButtonRow() {
         buttonStack.orientation = .horizontal
         buttonStack.alignment = .centerY
@@ -117,7 +126,7 @@ final class SelectionToolbarView: NSView {
         buttonStack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(buttonStack)
 
-        for item in SelectionToolbarItem.qqPrimaryOrder {
+        for item in SelectionToolbarItem.qqPrimaryOrder where isVisible(item) {
             if item == .scrollingCapture || item == .pin || item == .cancel {
                 buttonStack.addArrangedSubview(separator())
             }
@@ -138,7 +147,7 @@ final class SelectionToolbarView: NSView {
         moreButton.isBordered = false
         moreButton.imagePosition = .imageOnly
         moreButton.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "更多")
-        moreButton.contentTintColor = NSColor(calibratedWhite: 0.18, alpha: 1)
+        moreButton.contentTintColor = ScreenshotChromePalette.text
         moreButton.target = self
         moreButton.action = #selector(showMoreMenu(_:))
         moreButton.translatesAutoresizingMaskIntoConstraints = false
@@ -199,14 +208,14 @@ final class SelectionToolbarView: NSView {
         for (item, button) in buttons {
             let isSelected = item == selectedItem && item.kind != .completion
             button.layer?.backgroundColor = isSelected
-                ? NSColor(calibratedRed: 0, green: 0.60, blue: 1, alpha: 0.14).cgColor
+                ? ScreenshotChromePalette.selectedBackground.cgColor
                 : NSColor.clear.cgColor
             button.contentTintColor = isSelected
-                ? NSColor(calibratedRed: 0, green: 0.52, blue: 0.94, alpha: 1)
-                : NSColor(calibratedWhite: 0.18, alpha: 1)
+                ? ScreenshotChromePalette.accent
+                : ScreenshotChromePalette.text
         }
-        buttons[.cancel]?.contentTintColor = NSColor(calibratedWhite: 0.30, alpha: 1)
-        buttons[.copy]?.contentTintColor = NSColor(calibratedRed: 0, green: 0.60, blue: 1, alpha: 1)
+        buttons[.cancel]?.contentTintColor = ScreenshotChromePalette.mutedText
+        buttons[.copy]?.contentTintColor = ScreenshotChromePalette.accent
     }
 
     @objc private func chooseItem(_ sender: NSButton) {
@@ -245,7 +254,7 @@ final class SelectionToolbarView: NSView {
 
     @objc private func showMoreMenu(_ sender: NSButton) {
         let menu = NSMenu(title: "更多截图工具")
-        for item in SelectionToolbarItem.qqOverflowOrder {
+        for item in SelectionToolbarItem.qqOverflowOrder where isVisible(item) {
             let menuItem = NSMenuItem(
                 title: item.title,
                 action: #selector(chooseOverflowItem(_:)),

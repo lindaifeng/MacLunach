@@ -9,6 +9,7 @@ final class LauncherPanelController: NSObject {
     private let panel: LauncherPanel
     private let themeStore: ThemeStore
     private let searchCoordinator: SearchCoordinator
+    private let searchEnvironment: SearchEnvironment
     private let featureStore: FeatureAreaStore
 
     init(
@@ -18,6 +19,7 @@ final class LauncherPanelController: NSObject {
         themeStore: ThemeStore
     ) {
         self.themeStore = themeStore
+        self.searchEnvironment = searchEnvironment
         self.featureStore = featureStore
         searchCoordinator = SearchCoordinator(
             environment: searchEnvironment,
@@ -35,9 +37,9 @@ final class LauncherPanelController: NSObject {
             defer: false
         )
         super.init()
-        panel.isFloatingPanel = true
+        panel.isFloatingPanel = false
         // 启动器与普通功能区保持同一层级，由当前点击/Key Window 决定谁显示在最前。
-        panel.level = .floating
+        panel.level = .normal
         // UI 测试宿主会在启动后短暂取得焦点；此时不应让待测面板立即消失。
         panel.hidesOnDeactivate = !Self.isRunningUITests
         panel.isOpaque = false
@@ -84,33 +86,37 @@ final class LauncherPanelController: NSObject {
     private func present() {
         searchCoordinator.prepareForPresentation()
         centerPanelOnActiveScreen()
+        panel.restorePresentationOpacity()
         NSApp.activate()
         NotificationCenter.default.post(name: .touchLauncherWillDisplay, object: nil)
         panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(nil)
         panel.orderFrontRegardless()
+        focusSearchField(in: panel.contentView)
+    }
+
+    private func focusSearchField(in view: NSView?) {
+        guard let view else { return }
+        if let field = view as? SearchTextView {
+            panel.makeFirstResponder(field)
+            return
+        }
+        for child in view.subviews { focusSearchField(in: child) }
     }
 
     private func centerPanelOnActiveScreen() {
-        let mouseLocation = NSEvent.mouseLocation
-        let targetScreen = NSScreen.screens.first { $0.frame.contains(mouseLocation) }
-            ?? panel.screen
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        guard let targetScreen else { return }
-
-        panel.setFrameOrigin(Self.centeredOrigin(panelSize: panel.frame.size, in: targetScreen.frame))
+        if let screen = TouchScreenPlacement.mouseScreen ?? panel.screen {
+            panel.setContentSize(TouchScreenPlacement.fittingSize(Self.contentSize, in: screen.visibleFrame))
+            TouchScreenPlacement.center(panel, on: screen)
+        }
     }
 
     static func centeredOrigin(panelSize: NSSize, in screenFrame: NSRect) -> NSPoint {
-        NSPoint(
-            x: screenFrame.midX - panelSize.width / 2,
-            y: screenFrame.midY - panelSize.height / 2
-        )
+        TouchScreenPlacement.fittingFrame(size: panelSize, in: screenFrame).origin
     }
 
     func hide() {
-        panel.orderOut(nil)
+        panel.concealImmediately()
+        searchEnvironment.shrinkMemory()
     }
 
     func toggle() {
@@ -145,17 +151,27 @@ final class LauncherPanelController: NSObject {
 
     private func performFeatureIfMapped(_ event: NSEvent) -> Bool {
         guard searchCoordinator.mode == .actions,
-              !(panel.firstResponder is any NSTextInputClient),
               searchCoordinator.query.isEmpty,
               !event.isARepeat,
-              event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
               let characters = event.charactersIgnoringModifiers,
               let character = characters.first,
               !character.isWhitespace else { return false }
 
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let isOptionCombo = modifiers == .option
+        let isSingleKey = modifiers.isEmpty
+
+        // 当输入框为第一响应者时，单键打字用于搜索，不触发功能；但显式的 Option+键位是明确的快捷键意图，应予以触发
+        if panel.firstResponder is any NSTextInputClient, !isOptionCombo {
+            return false
+        }
+
+        guard isSingleKey || isOptionCombo else { return false }
+
         let key = String(character).lowercased()
         guard featureStore.hasLauncherAssignment(for: key) else { return false }
 
+        hide()
         Task { await featureStore.performLauncherKey(key) }
         return true
     }

@@ -123,8 +123,8 @@ final class FinderSync: FIFinderSync, @unchecked Sendable {
             let result = await actionDispatcher.createFile(in: directory, format: format)
             await MainActor.run {
                 switch result {
-                case .success:
-                    Self.logger.info("已新建文件")
+                case let .success(createdURL):
+                    Self.logger.info("已新建文件: \(createdURL.path)")
                 case .failure:
                     NSSound.beep()
                     Self.logger.error("新建文件动作失败")
@@ -152,8 +152,8 @@ final class FinderSync: FIFinderSync, @unchecked Sendable {
             let result = await actionDispatcher.createFolder(in: directory)
             await MainActor.run {
                 switch result {
-                case .success:
-                    Self.logger.info("已新建文件夹")
+                case let .success(createdURL):
+                    Self.logger.info("已新建文件夹: \(createdURL.path)")
                 case .failure:
                     NSSound.beep()
                     Self.logger.error("新建文件夹动作失败")
@@ -276,8 +276,20 @@ final class FinderSync: FIFinderSync, @unchecked Sendable {
             await MainActor.run {
                 switch result {
                 case let .success(move) where !move.conflicts.isEmpty:
+                    let movedSourcePaths = Set(move.movedItems.map { $0.sourceURL.standardizedFileURL })
+                    let remainingItems = snapshot.items.filter {
+                        !movedSourcePaths.contains($0.url.standardizedFileURL)
+                    }
+                    let effectiveSnapshot = MoveClipboardSnapshot(
+                        items: remainingItems,
+                        createdAt: snapshot.createdAt,
+                        expiresAt: snapshot.expiresAt
+                    )
+                    if !movedSourcePaths.isEmpty {
+                        try? moveClipboardStore.save(effectiveSnapshot)
+                    }
                     let request = MoveConflictRequest(
-                        snapshot: snapshot,
+                        snapshot: effectiveSnapshot,
                         destination: destination,
                         conflicts: move.conflicts
                     )

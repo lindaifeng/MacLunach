@@ -26,9 +26,10 @@ struct GlassBackground: NSViewRepresentable {
 
     func updateNSView(_ view: NSVisualEffectView, context: Context) {
         view.material = reduceTransparency ? .windowBackground : material
+        let effectiveOpacity = max(0.32, themeColorOpacity)
         view.alphaValue = reduceTransparency
             ? 1
-            : theme.panel.effectOpacity * themeColorOpacity
+            : theme.panel.effectOpacity * effectiveOpacity
     }
 
     private var material: NSVisualEffectView.Material {
@@ -45,15 +46,23 @@ struct PanelThemeBackground: View {
     let theme: ThemeDefinition
     let reduceTransparency: Bool
     let themeColorOpacity: Double
+    /// 是否自带背后模糊。已单独叠加 `GlassBackground` 的调用方传 false。
+    let includesBlur: Bool
+    /// 窗口色之下的实色垫底强度，保证功能面板文字不被背后内容干扰。
+    let underlay: Double
 
     init(
         theme: ThemeDefinition,
         reduceTransparency: Bool,
-        themeColorOpacity: Double = 1
+        themeColorOpacity: Double = 1,
+        includesBlur: Bool = true,
+        underlay: Double = 0.4
     ) {
         self.theme = theme
         self.reduceTransparency = reduceTransparency
         self.themeColorOpacity = themeColorOpacity
+        self.includesBlur = includesBlur
+        self.underlay = underlay
     }
 
     var body: some View {
@@ -61,6 +70,14 @@ struct PanelThemeBackground: View {
             if reduceTransparency {
                 theme.panel.fallback.color
             } else {
+                if includesBlur {
+                    GlassBackground(
+                        theme: theme,
+                        reduceTransparency: false,
+                        themeColorOpacity: themeColorOpacity
+                    )
+                }
+                theme.panel.fallback.color.opacity(max(0.28, underlay * themeColorOpacity))
                 theme.panel.gradient.gradient.opacity(themeColorOpacity)
                 theme.panel.tint.color.opacity(themeColorOpacity)
             }
@@ -92,7 +109,8 @@ struct FeatureWorkspaceBackground: View {
             PanelThemeBackground(
                 theme: theme,
                 reduceTransparency: reduceTransparency,
-                themeColorOpacity: themeColorOpacity
+                themeColorOpacity: themeColorOpacity,
+                includesBlur: false
             )
         }
         .allowsHitTesting(false)
@@ -113,39 +131,11 @@ struct TextWorkflowWorkspaceBackground: View {
 
     var body: some View {
         ZStack {
-            if theme.id == .graphite {
-                // 使用主题 fallback 而不是另一套固定 RGB 值。默认 #484848
-                // 经 5.5%–7.5% 的中性遮罩后约为 #444444–#434343，既贴近
-                // 参考图，也消除旧渐变在窗口底部突然变暗、发蓝的问题。
-                theme.panel.fallback.color
-                    .opacity(reduceTransparency ? 1 : themeColorOpacity)
-                LinearGradient(
-                    stops: [
-                        .init(color: .black.opacity(0.055), location: 0),
-                        .init(color: .black.opacity(0.065), location: 0.52),
-                        .init(color: .black.opacity(0.075), location: 1)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .opacity(reduceTransparency ? 1 : themeColorOpacity)
-
-                // 仅保留几乎不可察觉的主题反射，维持窗口层次，同时避免
-                // 把右上角重新抬成与参考图不同的亮灰或冷蓝。
-                RadialGradient(
-                    colors: [theme.panel.reflection.color, .clear],
-                    center: .topTrailing,
-                    startRadius: 0,
-                    endRadius: 420
-                )
-                .opacity(reduceTransparency ? 0 : 0.18 * themeColorOpacity)
-            } else {
-                FeatureWorkspaceBackground(
-                    theme: theme,
-                    reduceTransparency: reduceTransparency,
-                    themeColorOpacity: themeColorOpacity
-                )
-            }
+            FeatureWorkspaceBackground(
+                theme: theme,
+                reduceTransparency: reduceTransparency,
+                themeColorOpacity: themeColorOpacity
+            )
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -154,14 +144,111 @@ struct TextWorkflowWorkspaceBackground: View {
 
 extension ThemeDefinition {
     var preferredColorScheme: ColorScheme? {
-        switch id {
-        case .night, .graphite:
-            return .dark
-        case .day:
-            return .light
-        case .defaultGlass:
-            return nil
+        id.isDark ? .dark : .light
+    }
+}
+
+/// 所有由用户主动触发的窗口统一跟随触发瞬间鼠标所在的显示器。
+///
+/// 不使用 `NSScreen.main`：它代表带菜单栏的主显示器，并不代表用户当前正在操作的显示器。
+@MainActor
+enum TouchScreenPlacement {
+    /// 由全局快捷键回调冻结的触发屏幕。TaskLocal 会随异步截图/插件派发链路
+    /// 传播，同时不会污染之后由鼠标点击打开的普通窗口。
+    @TaskLocal static var hotKeyDisplayID: UInt32?
+
+    static func screen(
+        containing point: CGPoint = NSEvent.mouseLocation,
+        screens: [NSScreen] = NSScreen.screens
+    ) -> NSScreen? {
+        if let screen = screen(displayID: hotKeyDisplayID, screens: screens) {
+            return screen
         }
+        if let matched = screens.first(where: { $0.frame.contains(point) }) {
+            return matched
+        }
+        if let matched = screens.first(where: { $0.frame.insetBy(dx: -4, dy: -4).contains(point) }) {
+            return matched
+        }
+        // 若鼠标位于多显示器拼接边缘或外侧，寻找物理距离最近的屏幕，防止误判回主屏
+        var closestScreen: NSScreen?
+        var minDistance = CGFloat.greatestFiniteMagnitude
+        for s in screens {
+            let dx = s.frame.midX - point.x
+            let dy = s.frame.midY - point.y
+            let dist = dx * dx + dy * dy
+            if dist < minDistance {
+                minDistance = dist
+                closestScreen = s
+            }
+        }
+        return closestScreen ?? NSScreen.main ?? screens.first
+    }
+
+    static func screen(
+        displayID: UInt32?,
+        screens: [NSScreen] = NSScreen.screens
+    ) -> NSScreen? {
+        guard let displayID else { return nil }
+        return screens.first { screen in
+            guard let number = screen.deviceDescription[
+                NSDeviceDescriptionKey("NSScreenNumber")
+            ] as? NSNumber else {
+                return false
+            }
+            return number.uint32Value == displayID
+        }
+    }
+
+    static var mouseScreen: NSScreen? {
+        screen(containing: NSEvent.mouseLocation)
+    }
+
+    static var mouseDisplayID: UInt32? {
+        // 优先使用 Quartz 全局事件系统，能够精准识别外接副屏与多显示器绝对坐标
+        if let quartzPoint = CGEvent(source: nil)?.location,
+           let id = GlobalHotKeyController.displayID(atQuartzPoint: quartzPoint) {
+            return id
+        }
+        if let screen = mouseScreen,
+           let number = screen.deviceDescription[
+             NSDeviceDescriptionKey("NSScreenNumber")
+           ] as? NSNumber {
+            return number.uint32Value
+        }
+        return nil
+    }
+
+    static var activeDisplayID: UInt32? {
+        hotKeyDisplayID ?? mouseDisplayID
+    }
+
+    static func center(_ window: NSWindow, on screen: NSScreen? = nil) {
+        guard let screen = screen ?? mouseScreen ?? window.screen else { return }
+        let frame = screen.visibleFrame
+        window.minSize = fittingSize(window.minSize, in: frame)
+        window.setFrame(fittingFrame(size: window.frame.size, in: frame), display: false)
+    }
+
+    /// 使用实际工作区坐标，兼容副屏负坐标与 Dock 的不同位置。
+    static func fittingSize(_ size: NSSize, in visibleFrame: NSRect) -> NSSize {
+        NSSize(width: min(size.width, max(1, visibleFrame.width)),
+               height: min(size.height, max(1, visibleFrame.height)))
+    }
+
+    static func fittingFrame(size: NSSize, in visibleFrame: NSRect) -> NSRect {
+        let fitted = fittingSize(size, in: visibleFrame)
+        return NSRect(x: visibleFrame.midX - fitted.width / 2,
+                      y: visibleFrame.midY - fitted.height / 2,
+                      width: fitted.width, height: fitted.height)
+    }
+
+    static func frameIndex(
+        containing point: CGPoint,
+        frames: [CGRect]
+    ) -> Int? {
+        frames.firstIndex { $0.contains(point) }
+            ?? frames.firstIndex { $0.insetBy(dx: -1, dy: -1).contains(point) }
     }
 }
 
